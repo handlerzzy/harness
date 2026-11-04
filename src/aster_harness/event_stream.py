@@ -19,6 +19,7 @@ class EventStream(Generic[T, R]):
         self._is_complete = is_complete
         self._extract_result = extract_result
         self._done = False
+        self._discard_events = False
         self._result: asyncio.Future[R] | None = None
         self._pending_result: tuple[bool, R | BaseException] | None = None
         self._background_task: asyncio.Task[object] | None = None
@@ -47,6 +48,10 @@ class EventStream(Generic[T, R]):
         if self._is_complete(event):
             self._set_result(self._extract_result(event))
             self._done = True
+        if self._discard_events:
+            if self._done:
+                self.end()
+            return
         while self._waiting:
             waiter = self._waiting.popleft()
             if not waiter.done():
@@ -95,7 +100,11 @@ class EventStream(Generic[T, R]):
                 return
             yield cast(T, item)
 
-    async def result(self) -> R:
+    async def result(self, *, discard_events: bool = False) -> R:
+        """Await the final result, optionally discarding buffered and future events."""
+        if discard_events:
+            self._discard_events = True
+            self._queue.clear()
         return await self._future()
 
 

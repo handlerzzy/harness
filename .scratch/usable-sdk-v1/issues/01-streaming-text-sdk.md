@@ -40,3 +40,11 @@
 由另一独立子代理审查：未发现本票需求遗漏、范围扩张或错误实现。公开配置、内存 Session、文本历史、流/一次性完成、可观察事件、可选元信息、明确失败及离线 HTTP 边界测试均已覆盖；工具、重试、代理修复与自动上下文管理按票据分工保留给后续工作。
 
 审查汇总：Standards 0 项，Spec 0 项；两轴均无待修复问题。
+
+### 2026-11-04：一次性完成的累计快照内存修复
+
+- 修复审查指出的 P2：`complete_simple()` 只等待最终结果，适配器深拷贝的累计消息一直留在无人消费的事件队列。公开 SDK + 惰性 HTTP SSE 回归以 8,000 个四字符增量复现，32,000 字符的峰值内存约 128.95 MiB；连续返回和逐块让出执行权两种情况均失败。
+- 重新阅读固定提交 `3da591ab74ab9ab407e72ed882600b2c851fae21` 的 `packages/ai/src/models.ts`、`src/utils/event-stream.ts`、`src/api/openai-completions.ts` 及 `test/stream.test.ts`。上游一次性调用同样等待流的最终结果，但事件引用可变的累计消息；Python 保留已有独立快照语义，在 `EventStream.result()` 增加显式 `discard_events=True`，清理已缓存事件并停止缓存后续事件，仍从终态提取结果。`Models.complete_simple()` 使用该模式，普通 `stream_simple()` / `result()` 默认行为保持兼容。
+- 不依赖后台消费任务的调度，避免 HTTP 数据连续就绪时仍积存整段响应。修复后的同规模公开复现峰值约 0.09 MiB；回归要求低于宽松的 8 MiB 上限，并检查完整文本、正常终态及响应关闭。
+- 验证：`tests/test_sdk.py` 为 **25 passed**；完整离线 `pytest -q` 为 **334 passed, 1 skipped**（真实服务验收未运行），包含事件流、取消/重试、手动/自动压缩及摘要失败回归。`mypy src examples scripts`、`ruff check src tests examples scripts`、`ruff format --check src tests examples scripts`、`git diff --check` 均通过。完整测试因沙箱内 JSONL 异步文件测试等待而在沙箱外运行。
+- 双轴复审：以修复前 `91d54fee30c10fdf7e9a48892f3e9e6381d4ad35` 为基点，两位独立子代理审查本次工作区改动；Standards **0 项**，Spec **0 项**。Spec 审查补充核验已有缓存、终态后启用丢弃、等待中的迭代器与异常结算，未发现遗留问题。

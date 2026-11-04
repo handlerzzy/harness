@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import tracemalloc
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,41 @@ async def test_public_model_stream_and_completion_share_results_across_utf8_chun
     assert "".join(e["delta"] for e in events if e["type"] == "text_delta") == "世界🙂"
     assert [e["partial"]["content"][0]["text"] for e in events if e["type"] == "text_delta"] == ["世界", "世界🙂"]
     assert all(response.closed for response in responses)
+
+
+@pytest.mark.parametrize("yield_between_chunks", [False, True])
+async def test_completion_keeps_long_response_memory_bounded(tmp_path: Path, yield_between_chunks: bool) -> None:
+    class LongBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            delta = sse(chunk("abcd"), done=False)
+            for _ in range(8000):
+                if yield_between_chunks:
+                    await asyncio.sleep(0)
+                yield delta
+            yield sse(chunk(finish="stop"))
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    response = LongBody()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=response))
+    ) as client:
+        harness = sdk(tmp_path, client)
+        tracemalloc.start()
+        try:
+            result = await asyncio.wait_for(harness.models.complete_simple(harness.get_model(), {"messages": []}), 10)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+    assert result["content"] == [{"type": "text", "text": "abcd" * 8000}]
+    assert result["stopReason"] == "stop"
+    assert response.closed
+    # Allow ample HTTP/parser overhead for 32 KB of output, but not accumulated snapshots.
+    assert peak < 8 * 1024 * 1024, f"Completion peaked at {peak / 1024 / 1024:.2f} MiB"
 
 
 @pytest.mark.parametrize(

@@ -46,7 +46,7 @@ class Models:
         context: Mapping[str, Any],
         options: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return await self.stream_simple(model, context, options).result()
+        return await self.stream_simple(model, context, options).result(discard_events=True)
 
     streamSimple = stream_simple
     completeSimple = complete_simple
