@@ -75,11 +75,12 @@ JSONL 保留任务与工具结果供审查。重新执行请使用新的任务�
 
 | 检查 | 本轮结果 |
 | --- | --- |
-| Python 3.11.16 完整测试 | 331 passed、1 skipped（11.86 秒） |
-| Python 3.12.3 完整测试 | 331 passed、1 skipped（12.12 秒），使用独立环境安装的 wheel |
-| Python 3.13.13 完整测试 | 331 passed、1 skipped（11.92 秒），使用独立环境安装的 wheel |
+| Python 3.11.16 完整测试 | 332 passed、1 skipped（12.49 秒） |
+| Python 3.12.3 完整测试 | 332 passed、1 skipped（12.63 秒），使用独立环境安装的 wheel |
+| Python 3.13.13 完整测试 | 332 passed、1 skipped（12.37 秒），使用独立环境安装的 wheel |
 | 格式、lint、严格类型 | 三个版本均通过，覆盖 src/tests/examples/scripts（mypy 不含 tests），65 个格式文件、43 个类型检查文件 |
 | wheel 与源码包 | Python 3.11 构建；独立 3.11/3.12/3.13 环境均从 /tmp 以 -I 完成 HTTP/工具/JSONL/重开验收；3.11 环境只安装运行依赖 |
+| 独立代码审查 | Standards 0 项；Spec 的 1 项 P2 验收假阳性已修复并复核，0 项遗留 |
 | 真实 Chat Completions 服务 | **未运行**，五项 MODEL 配置均缺失；显式入口实际返回 not-run / skipped |
 
 真实服务缺失配置的原始报告保存在 [acceptance-live.json](acceptance-live.json)。

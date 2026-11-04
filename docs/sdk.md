@@ -57,7 +57,7 @@ python examples/coding_task.py --cwd /tmp/new-disposable-project --sessions-root
 断言，不使用模型可修改的测试文件，不断言模型的固定措辞。
 每次 prompt 默认限时 180 秒，可通过 `--timeout` 调整；到期会取消活动 Harness。
 
-报告区分 `passed`、`failed` 和配置缺失/非法时的 `not-run`，记录时间、去除凭据和查询参数的
+报告区分 `passed`、`failed` 和配置缺失或模型限制非法时的 `not-run`，记录时间、去除凭据和查询参数的
 endpoint、模型、工具、验证输出/退出码和 Session 路径。退出码分别为 0、1、2；Ctrl-C 为 130。
 真实结果与复现步骤见 [验收记录](acceptance.md)。
 
