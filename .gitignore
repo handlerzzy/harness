@@ -1,7 +1,9 @@
+# Python build and test artifacts
 __pycache__/
 *.py[cod]
 *.egg-info/
 .coverage
+.coverage.*
 coverage.json
 .mypy_cache/
 .pytest_cache/
@@ -10,6 +12,34 @@ coverage.json
 build/
 dist/
 htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# Local configuration and credentials
 .env
 .env.*
 !.env.example
+/.aws/
+/.agents/
+/.codex/
+
+# Local development notes and generated acceptance reports
+/.scratch/
+/AGENTS.md
+/docs/agents/
+/UPSTREAM_COMPARISON.md
+/docs/acceptance-live.json
+
+# Session history and logs
+.sessions/
+*.log
+
+# Editor and operating system files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

@@ -1,6 +1,6 @@
 # 首版 SDK 验收记录
 
-本记录对应 ticket [07：交付示例、可安装 SDK 和完整验收](../.scratch/usable-sdk-v1/issues/07-examples-packaging-acceptance.md)。
+本记录对应本地工单 07：交付示例、可安装 SDK 和完整验收。
 参考 Pi 固定提交 `3da591ab74ab9ab407e72ed882600b2c851fae21` 的 SDK 组装、文档、
 `sdk-session-manager.test.ts` 和 `sdk-skills.test.ts`，沿用本项目的 Harness/Session。
 完整使用方法及兼容取舍见 [SDK 文档](sdk.md)。
@@ -83,7 +83,7 @@ JSONL 保留任务与工具结果供审查。重新执行请使用新的任务�
 | 独立代码审查 | Standards 0 项；Spec 的 1 项 P2 验收假阳性已修复并复核，0 项遗留 |
 | 真实 Chat Completions 服务 | **未运行**，五项 MODEL 配置均缺失；显式入口实际返回 not-run / skipped |
 
-真实服务缺失配置的原始报告保存在 [acceptance-live.json](acceptance-live.json)。
+真实服务缺失配置的原始报告保存在本地 `docs/acceptance-live.json`，不纳入版本控制。
 没有 endpoint 或模型通过真实服务验收；确定性通过只证明受控 HTTP 范围的行为。
 本轮验证以 Linux 为基线，不声称已验证 Windows/macOS。其他 API 协议、厂商扩展、
 多模态、完整应用界面、隐式资源发现、跨进程并发写会话及崩溃后自动重放均在首版范围外。
