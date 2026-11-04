@@ -13,11 +13,11 @@
 | 模型接入 | OpenAI-compatible Chat Completions、HTTP/SSE 流式解析、文本与工具调用生成、可选 reasoning 与 usage |
 | Agent Loop | 多轮模型与工具闭环、参数预处理和 Schema 校验、工具前后 hooks、并行／串行工具批 |
 | 运行控制 | steering、follow-up、协作式取消、生命周期事件与订阅 |
-| SDK | `create_harness()`、自定义工具、可选内置 `read` / `write` / `edit` / `bash` |
+| SDK | `create_harness()`、`create_session()` / `open_session()`、显式 skills/提示模板、自定义工具、可选内置 `read` / `write` / `edit` / `bash` |
 | 请求可靠性 | 有界请求重试、超时、取消传播、流式中断处理；已执行的工具不会因 HTTP 重试而重跑 |
 | 会话与资源基础 | 树形 Session、JSONL 存储、分支与上下文重建、Skills、提示模板、摘要压缩 |
 
-当前 SDK 默认使用内存 Session。持久化 Session 需要显式组装；底层已有压缩能力，SDK 尚未自动按窗口阈值触发压缩。当前直接接入的模型协议为 Chat Completions，其他协议可通过模型层扩展。
+当前 SDK 默认使用内存 Session，也可通过 `create_session(cwd=".", sessions_root=".sessions")` 新建自动保存的 JSONL 会话，再用 `open_session(path)` 显式打开并继续提问。底层已有压缩能力，SDK 尚未自动按窗口阈值触发压缩。当前直接接入的模型协议为 Chat Completions，其他协议可通过模型层扩展。
 
 ## 快速开始
 
@@ -99,7 +99,7 @@ asyncio.run(main())
 
 自定义工具使用 `AgentTool` 声明参数约束与执行函数，再通过 `tools=[...]` 传入。模型生成工具调用的事件与真实工具执行事件相互独立：完整参数通过校验后，运行时才会执行工具。
 
-更多工具示例、请求 hooks、重试边界、取消语义及 Session 组装方式见 [SDK 使用参考](docs/sdk.md)。
+更多工具示例、请求 hooks、重试边界、取消语义、[Session 保存与继续](docs/sdk.md#session-保存与继续)及[显式资源调用](docs/sdk.md#显式-skills-与提示模板)见 SDK 使用参考。
 
 ## 设计主线
 
@@ -167,7 +167,6 @@ uv build
 
 ## 开发方向
 
-- SDK 层的持久化 Session 和资源配置。
 - 手动与自动压缩策略的完整接入。
 - 更多端到端示例与可复现任务评估。
 

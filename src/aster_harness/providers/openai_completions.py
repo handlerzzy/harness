@@ -26,13 +26,26 @@ def _text(content: Any, *, assistant: bool = False, separator: str = "") -> str:
 
 
 def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any]) -> dict[str, Any]:
-    messages = []
+    messages: list[dict[str, Any]] = []
+    pending_tool_ids: dict[str, None] = {}
+
+    def append_missing_results() -> None:
+        # A saved call may have outlived its execution (e.g. process exit).
+        # Satisfy the HTTP protocol without inventing success or altering Session.
+        messages.extend(
+            {"role": "tool", "tool_call_id": call_id, "content": "No result provided"} for call_id in pending_tool_ids
+        )
+        pending_tool_ids.clear()
+
     if context.get("systemPrompt"):
         messages.append({"role": "system", "content": context["systemPrompt"]})
     for message in context.get("messages", []):
+        if message["role"] != "toolResult":
+            append_missing_results()
         if message["role"] == "assistant" and message.get("stopReason") in {"error", "aborted"}:
             continue
         if message["role"] == "toolResult":
+            pending_tool_ids.pop(message["toolCallId"], None)
             messages.append(
                 {
                     "role": "tool",
@@ -57,6 +70,7 @@ def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any
                 block for block in message["content"] if isinstance(block, dict) and block.get("type") == "toolCall"
             ]
             if calls:
+                pending_tool_ids.update(dict.fromkeys(call["id"] for call in calls))
                 converted["tool_calls"] = [
                     {
                         "id": call["id"],
@@ -69,6 +83,7 @@ def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any
                     for call in calls
                 ]
         messages.append(converted)
+    append_missing_results()
     payload: dict[str, Any] = {
         "model": model["id"],
         "messages": messages,

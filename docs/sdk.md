@@ -75,13 +75,114 @@ existing Agent or Harness. Existing injected `stream_fn`, `stream_proxy`, and
 Harness APIs continue to work. Model dictionaries, messages, and stream option
 mappings retain the existing camelCase field names. There is no API migration.
 
-Pass `session=Session(...)` to reuse a Session through the existing storage API;
-otherwise history stays in memory. API keys stay on the model access object,
+Pass `session=await create_session(...)` or `session=await open_session(path)`
+to select a Session explicitly; existing `Session(...)` instances remain supported.
+Otherwise history stays in memory. API keys stay on the model access object,
 not in the model dictionary or Session. Pass `http_client=httpx.AsyncClient(...)`
 to control the HTTP transport, including offline tests. The caller owns that
 client and must close it; without one the adapter closes its own client per
 model call. The 60-second default bounds each HTTP attempt, including response
 reading; `timeout_ms` overrides it and must be finite and positive.
+
+## Session 保存与继续
+
+`create_session(cwd=..., sessions_root=None)` 显式新建内存 Session；指定
+`sessions_root` 则复用已有 JSONL 仓库创建新文件，按工作目录归档。相对的
+`sessions_root` 以 `cwd` 为基准，返回的 metadata 包含绝对 `path`。
+每次创建得到独立会话，不会隐式查找或继续最近会话。
+
+```python
+import os
+from aster_harness import create_harness, create_session, open_session
+
+# 以下代码在应用的 async 函数内执行。
+model_options = dict(
+    api_key=os.environ["MODEL_API_KEY"],
+    base_url=os.environ["MODEL_BASE_URL"],
+    model_id=os.environ["MODEL_ID"],
+    context_window=int(os.environ["MODEL_CONTEXT_WINDOW"]),
+    max_tokens=int(os.environ["MODEL_MAX_TOKENS"]),
+)
+session = await create_session(cwd=".", sessions_root=".sessions")
+# 不落盘时改用：session = await create_session(cwd=".")
+harness = create_harness(
+    **model_options, cwd=".", session=session,
+    system_prompt="根据工具结果回答。", builtin_tools=True,
+)
+result = await harness.prompt("读取 README.md，记录项目的主要功能。")
+metadata = await session.get_metadata()
+print(result["stopReason"], metadata["path"])
+```
+
+Harness 在 `message_end` 时追加消息，配置变更沿用已有保存点机制；
+等待 `prompt()` 完成即可，无需另调 `save()`。JSONL 保存对话、工具调用与结果、
+模型/思考级别/启用工具的变更历史，保留现有 Session 树、分支、仓库和存储格式。
+
+在另一个实例或新进程内，使用上一步输出的准确路径：
+
+```python
+# 在新进程重新构造上面的 model_options，凭据仍从运行环境读取。
+session = await open_session("/absolute/path/from/metadata.jsonl")
+metadata = await session.get_metadata()
+harness = create_harness(
+    **model_options, cwd=metadata["cwd"], session=session,
+    system_prompt="根据工具结果回答。", builtin_tools=True,
+)
+result = await harness.prompt("刚才读到的主要功能是什么？")
+```
+
+`open_session(path)` 的相对路径以当前进程工作目录为基准；文件缺失或非法时
+抛出 `SessionError`，不会新建会话。它重建已选分支，后续 HTTP 请求实际使用该分支的
+对话及对应工具结果。旧分支仍保存在文件中，可继续通过现有 `Session.move_to()`、
+Harness `navigate_tree()` 或仓库 `fork()` 操作。
+
+打开会话只恢复历史依据。模型连接、API key、system prompt、工作目录、工具实现和
+资源由当前调用者显式提供；配置历史可通过 `session.build_context()` 检查，不会覆盖
+当前 Harness 配置。SDK 不把 API key、请求 headers 或整个连接配置写入 Session；
+应用仍需自行管理写入对话、工具结果和自定义 metadata 的内容。
+
+失败/取消的结果保留原有错误状态，不会记录为成功。重新打开不会自动执行已保存的
+工具调用。若中断发生在调用已保存而结果尚未保存之间，适配器仅在后续 HTTP 请求中
+为缺失结果补入 `No result provided`，已保存的真实结果保持原样，Session 中不会补写
+成功或虚构执行记录。失败/取消的 assistant 消息保留在历史中，发送请求时省略。
+缺失结果无法证明外部副作用是否发生；应用应检查历史及实际状态后显式继续提问。
+这不提供崩溃后的执行接续、回滚、恰好一次执行或多个进程同时写入同一会话的保证。
+
+## 显式 skills 与提示模板
+
+通过已有加载器读取调用者指定的目录或文件，检查 diagnostics 后，将结果显式传给
+`create_harness(skills=..., prompt_templates=...)`：
+
+```python
+from aster_harness import NodeExecutionEnv, load_prompt_templates, load_skills
+
+env = NodeExecutionEnv(cwd="/path/to/project")
+skills = await load_skills(env, ["resources/skills"])
+templates = await load_prompt_templates(env, ["resources/prompts/review.md"])
+if skills["diagnostics"] or templates["diagnostics"]:
+    raise RuntimeError((skills["diagnostics"], templates["diagnostics"]))
+
+harness = create_harness(
+    **model_options, cwd=env.cwd, session=session,
+    skills=skills["skills"], prompt_templates=templates["promptTemplates"],
+    builtin_tools=True,
+)
+await harness.skill("review", "检查 src/ 下的错误处理。")
+await harness.prompt_from_template("review", ["src/main.py", "错误处理"])
+```
+
+这里假定 skills 目录内有名为 `review` 的 SKILL.md；模板文件例如
+`请检查 $1，重点关注 $2。完整参数：$ARGUMENTS`。`skill()` 将 skill 正文、来源路径
+和附加指令组成实际用户消息；`prompt_from_template()` 替换 `$1`、`$2`、`$ARGUMENTS`
+等参数后发起真实对话。两者使用同一模型、工具循环和 Session。也可直接传入已有的
+`Skill` / `PromptTemplate` 实例或对应 mappings。
+
+传入资源不会自动执行 skill、修改 system prompt 或发现额外配置；
+`disable-model-invocation` 的 skill 仍可由应用显式调用。已有加载器的目录遍历、
+忽略规则和模板参数语义保持不变。本入口不增加隐式配置继承、自动发现或热重载。
+Session 保存调用后的消息，打开时如需再次按名称调用资源，应重新显式加载并传入。
+
+## 请求与运行控制
 
 Chat Completions retries at most twice (three attempts total), waiting 100 ms
 and 200 ms by default. Only HTTP 408, 429, 500, 502, 503, 504, timeouts, network
@@ -146,6 +247,8 @@ def legacy_token_limit(event):
 
 harness.on("before_provider_payload", legacy_token_limit)
 ```
+
+## 自定义模型与工具
 
 ### Injected provider example
 
