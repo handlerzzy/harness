@@ -57,6 +57,7 @@ def create_harness(
     builtin_tools: bool = False,
     skills: Sequence[Skill | Mapping[str, Any]] | None = None,
     prompt_templates: Sequence[PromptTemplate | Mapping[str, Any]] | None = None,
+    compaction_settings: Mapping[str, Any] | None = None,
 ) -> AgentHarness:
     """Assemble the SDK with an explicit Session and loaded resources.
 
@@ -84,6 +85,7 @@ def create_harness(
             "session": session if session is not None else Session(InMemorySessionStorage()),
             "systemPrompt": system_prompt,
             "tools": configured_tools,
+            "compactionSettings": dict(compaction_settings or {}),
             "resources": {
                 "skills": [dict(skill) if isinstance(skill, Mapping) else skill for skill in skills or []],
                 "promptTemplates": [

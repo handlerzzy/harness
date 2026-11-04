@@ -17,7 +17,7 @@
 | 请求可靠性 | 有界请求重试、超时、取消传播、流式中断处理；已执行的工具不会因 HTTP 重试而重跑 |
 | 会话与资源基础 | 树形 Session、JSONL 存储、分支与上下文重建、Skills、提示模板、摘要压缩 |
 
-当前 SDK 默认使用内存 Session，也可通过 `create_session(cwd=".", sessions_root=".sessions")` 新建自动保存的 JSONL 会话，再用 `open_session(path)` 显式打开并继续提问。底层已有压缩能力，SDK 尚未自动按窗口阈值触发压缩。当前直接接入的模型协议为 Chat Completions，其他协议可通过模型层扩展。
+当前 SDK 默认使用内存 Session，也可通过 `create_session(cwd=".", sessions_root=".sessions")` 新建自动保存的 JSONL 会话，再用 `open_session(path)` 显式打开并继续提问。可用 `await harness.compact()` 手动压缩；SDK 默认也会在请求前按显式模型限制检查并自动压缩，缺少 usage 时使用估算。摘要和近期消息进入后续请求及重新打开的 Session；失败或压缩后仍超限会明确结束。策略默认值与配置见 [上下文压缩](docs/sdk.md#上下文压缩)。当前直接接入的模型协议为 Chat Completions，其他协议可通过模型层扩展。
 
 ## 快速开始
 
@@ -167,7 +167,6 @@ uv build
 
 ## 开发方向
 
-- 手动与自动压缩策略的完整接入。
 - 更多端到端示例与可复现任务评估。
 
 当前定位是单进程可嵌入 SDK。会话恢复用于重建历史，工具副作用的撤销、外部操作的恰好一次执行和多租户隔离需要应用另行设计。

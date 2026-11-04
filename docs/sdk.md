@@ -148,6 +148,82 @@ Harness `navigate_tree()` 或仓库 `fork()` 操作。
 缺失结果无法证明外部副作用是否发生；应用应检查历史及实际状态后显式继续提问。
 这不提供崩溃后的执行接续、回滚、恰好一次执行或多个进程同时写入同一会话的保证。
 
+## 上下文压缩
+
+公开手动入口保持为 `await harness.compact(custom_instructions=None)`，仅在 Harness
+空闲时调用。它通过 `Models.complete_simple()` 复用同一流式最终结果生成摘要，返回
+`summary`、`firstKeptEntryId`、`tokensBefore` 和 `details`。JSONL Session 自动保存
+compaction 记录，完整历史仍留在会话树中；后续请求及 `open_session(path)` 使用
+“最新摘要 + 保留消息 + 压缩后的新消息”的上下文。内存 Session 使用相同规则。
+
+```python
+# harness 已按上文配置，且已有对话历史
+checkpoint = await harness.compact("保留目标、关键决定和未完成的工作")
+await harness.prompt("继续刚才的任务")
+```
+
+`create_harness()` 默认启用自动压缩。每次模型请求前检查上下文，包括新用户消息、
+system prompt、工具声明和已完成的工具结果。检查发生在初始请求前，或一批工具全部
+结束并保存之后；自动路径使用内部协调方法，保持运行中的 Harness 忙碌，不调用仅允许
+idle 的公开 `compact()`。切点不以 toolResult 开始，保留的工具调用与结果一起进入请求。
+
+设 `W = context_window`、`O = max_tokens`，有效输入预算为 `B = W - O`，必须为正。
+默认参数随显式模型限制缩放：
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `enabled` | `True` | 启用自动压缩；手动入口始终可用 |
+| `reserveTokens` | `O + min(16384, max(1, B // 5))` | 输入量超过 `W - reserveTokens` 时触发 |
+| `keepRecentTokens` | `min(20000, max(1, B // 4))` | 按现有切分规则近似保留近期消息 |
+
+例如 W=4096、O=256 时，B=3840，reserveTokens=1024，触发阈值为 3072，
+keepRecentTokens=960。切分遵守消息边界，所以实际保留量可能超过目标；一个无法缩小的
+近期消息或工具结果可能导致压缩后仍超限。摘要输出上限沿用已有策略，为 reserveTokens
+的 80%（拆分轮次前缀摘要为 50%），且不超过模型的 O；拆分轮次最多生成两份摘要。
+
+可通过 SDK 的 `compaction_settings` 或直接 Harness 的 `compactionSettings` 配置：
+
+```python
+harness = create_harness(
+    **connection,  # 上文的显式模型连接、限制及 cwd
+    session=session,
+    compaction_settings={"enabled": True, "reserveTokens": 4096, "keepRecentTokens": 6000},
+)
+```
+
+`reserve_tokens`、`keep_recent_tokens` 也可用；两个 token 设置必须为正整数，
+并满足 `O <= reserveTokens < W`。配置需要匹配当前模型限制。
+关闭自动压缩（`enabled=False`）仍会阻止已知超过输入预算的请求。
+旧的直接 Harness 注入模型若没有显式窗口/输出限制，会保留原来的手动能力，自动检查
+不生效；SDK 调用应始终提供两个有效限制。
+
+上下文用量优先参考当前模型的最新有效 usage：totalTokens，或 input + output +
+cacheRead + cacheWrite，加上其后的估算消息。Chat Completions 的 input 已扣除显式
+cached_tokens，因此不会重复计算缓存输入。失败/取消消息、仅有部分计数的 usage、
+其他模型和最新压缩前保留消息的 usage 不作为当前用量依据。显式零计数仍为零，未知
+usage 不伪造为零。请求估算会作为保守下限，因此零计数也不会绕过上下文管理。
+
+估算复用现有每 4 个 UTF-16 字符约 1 token 的规则，计入转换后的摘要包装、
+system prompt、序列化工具声明，并为每条消息及请求增加 4 token 的 framing 余量。
+它是近似值，不是供应商 tokenizer；不能保证捕获服务端的所有超限情况。
+持久化 `details.contextUsage` 标明 `source`（`estimate` 或 `usage+estimate`）、
+`usageTokens`（未知为 None）、`estimatedTokens`、`trailingTokens` 等，
+`details.reason` 和 `details.settings` 记录触发原因与当时策略。不会把估算写成模型 usage。
+
+每次请求前的检查最多压缩一次，再对压缩上下文检查 B；不要求压回触发阈值。
+摘要请求本身也检查输入预算。摘要 HTTP/协议失败、空摘要、长度截断、取消或压缩后
+仍超过 B 时，停止这次操作，不进入压缩循环，不发送已知仍超限的继续请求。
+HTTP 瞬时失败仍遵循模型访问层已有的有界重试，不重放已完成工具。
+手动失败抛 `AgentHarnessError(code="compaction")`；运行中自动失败返回
+`stopReason="error"` 与 `errorMessage`，并正常结算 Agent 事件和 `settled`。
+使用 `await harness.abort()` 可取消手动或自动摘要；自动路径返回 `aborted`。
+摘要已保存但仍超限时，记录保留供检查；应用可显式调整限制、保留策略或历史后再继续。
+
+订阅者可观察 `compaction_start` 与 `compaction_end`，reason 为 `manual` 或
+`threshold`。成功保存时还发出既有 `session_compact`；end 的 `result` 表示成功，
+`errorMessage` 与 `aborted` 表示失败/取消。`session_before_compact` hook 继续可用，
+提供的摘要也会持久化并接受压缩后预算检查。
+
 ## 显式 skills 与提示模板
 
 通过已有加载器读取调用者指定的目录或文件，检查 diagnostics 后，将结果显式传给
@@ -223,10 +299,10 @@ assistant result is `aborted`. Request failures use assistant `stopReason="error
 ordinary tool failures use tool-result / `tool_execution_end.isError=True` and
 can be handled by a subsequent model turn.
 
-The SDK supports text, built-in and custom tool calls/results, and optional thinking.
-Images, additional provider-specific extensions, and automatic context management
-are outside this entry point's current scope; `context_window` records the
-explicit model limit for later context management. A premature EOF without a
+The SDK supports text, built-in and custom tool calls/results, optional thinking,
+and manual/automatic context compaction using explicit model limits. Images and
+additional provider-specific extensions are outside this entry point's current scope.
+A premature EOF without a
 legal `finish_reason` is an error, even after a `[DONE]` marker. A legal finish
 followed by EOF is accepted. Malformed JSON, HTTP failures, and timeouts terminate
 both event iteration and result waiting.

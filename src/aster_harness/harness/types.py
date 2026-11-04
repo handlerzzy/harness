@@ -31,7 +31,9 @@ FileErrorCode: TypeAlias = Literal[
 ExecutionErrorCode: TypeAlias = Literal[
     "aborted", "timeout", "shell_unavailable", "spawn_error", "callback_error", "unknown"
 ]
-CompactionErrorCode: TypeAlias = Literal["aborted", "summarization_failed", "invalid_session", "unknown"]
+CompactionErrorCode: TypeAlias = Literal[
+    "aborted", "summarization_failed", "context_overflow", "invalid_session", "unknown"
+]
 BranchSummaryErrorCode: TypeAlias = Literal["aborted", "summarization_failed", "invalid_session"]
 SessionErrorCode: TypeAlias = Literal[
     "not_found", "invalid_session", "invalid_entry", "invalid_fork_target", "storage", "unknown"

@@ -84,7 +84,14 @@ def _assistant_usage(message: AgentMessage) -> Mapping[str, Any] | None:
     if message.get("role") != "assistant" or message.get("stopReason") in {"aborted", "error"}:
         return None
     usage = message.get("usage")
-    return usage if isinstance(usage, Mapping) and calculate_context_tokens(usage) > 0 else None
+    if not isinstance(usage, Mapping):
+        return None
+    # A completion-only count cannot describe the input context. Explicit zero
+    # counts remain valid; absence and partial usage fall back to estimation.
+    complete = any(usage.get(key) is not None for key in ("totalTokens", "total_tokens")) or (
+        usage.get("input") is not None and usage.get("output") is not None
+    )
+    return usage if complete else None
 
 
 def get_last_assistant_usage(entries: Sequence[SessionTreeEntry]) -> Mapping[str, Any] | None:
@@ -141,7 +148,7 @@ def estimate_context_tokens(messages: Sequence[AgentMessage]) -> dict[str, int |
             break
     if usage_info is None:
         estimated = sum(estimate_tokens(message) for message in messages)
-        return {"tokens": estimated, "usageTokens": 0, "trailingTokens": estimated, "lastUsageIndex": None}
+        return {"tokens": estimated, "usageTokens": None, "trailingTokens": estimated, "lastUsageIndex": None}
     usage, index = usage_info
     usage_tokens = calculate_context_tokens(usage)
     trailing = sum(estimate_tokens(message) for message in messages[index + 1 :])
@@ -150,6 +157,31 @@ def estimate_context_tokens(messages: Sequence[AgentMessage]) -> dict[str, int |
         "usageTokens": usage_tokens,
         "trailingTokens": trailing,
         "lastUsageIndex": index,
+    }
+
+
+def estimate_request_context(context: Mapping[str, Any]) -> dict[str, Any]:
+    """Estimate a request with UTF-16 chars/4 plus bounded framing allowance.
+
+    Provider usage includes the preceding prompt and response; do not add the
+    same system/tools overhead again. The content estimate remains a floor.
+    """
+    messages = context.get("messages", [])
+    estimate = estimate_context_tokens(messages)
+    system_tokens = math.ceil(js_utf16_length(str(context.get("systemPrompt") or "")) / 4)
+    tools = [
+        {key: get_any_field(tool, key) for key in ("name", "description", "parameters")}
+        for tool in context.get("tools") or []
+    ]
+    tool_tokens = math.ceil(js_utf16_length(_safe_json_stringify(tools)) / 4) if tools else 0
+    content_tokens = sum(estimate_tokens(message) + 4 for message in messages) + system_tokens + tool_tokens + 4
+    index = estimate["lastUsageIndex"]
+    trailing_framing = 4 * (len(messages) - index - 1) if index is not None else 0
+    return {
+        **estimate,
+        "tokens": max(content_tokens, int(estimate["tokens"] or 0) + trailing_framing),
+        "estimatedTokens": content_tokens,
+        "source": "usage+estimate" if index is not None else "estimate",
     }
 
 
@@ -196,7 +228,10 @@ def find_cut_point(
             continue
         accumulated += estimate_tokens(entry["message"])
         if accumulated >= keep_recent_tokens:
-            cut_index = next((point for point in cut_points if point >= index), cut_index)
+            # A newest tool result can exceed the target by itself. If there
+            # is no later safe boundary, retain its entire call/result batch
+            # from the latest valid point rather than retaining all history.
+            cut_index = next((point for point in cut_points if point >= index), cut_points[-1])
             break
     while cut_index > start_index:
         previous = entries[cut_index - 1]
@@ -306,6 +341,9 @@ Be concise. Focus on what's needed to understand the kept suffix."""
 
 
 async def _complete_simple(models: Any, model: Any, context: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    window = int(_model_value(model, "context_window", "contextWindow", 0))
+    if window and estimate_request_context(context)["tokens"] + options["maxTokens"] > window:
+        raise CompactionError("context_overflow", "Summarization request exceeds the model input budget")
     method = get_any_field(models, "complete_simple", "completeSimple")
     if method is None:
         raise TypeError("models must provide complete_simple() or completeSimple()")
@@ -314,6 +352,18 @@ async def _complete_simple(models: Any, model: Any, context: dict[str, Any], opt
 
 def _model_value(model: Any, snake: str, camel: str, default: Any) -> Any:
     return get_any_field(model, snake, camel, default=default)
+
+
+def _summary_text(response: Mapping[str, Any], label: str) -> Result[str, CompactionError]:
+    reason = response.get("stopReason", response.get("stop_reason"))
+    if reason == "aborted":
+        return err(CompactionError("aborted", response.get("errorMessage") or f"{label} aborted"))
+    if reason not in {"stop", None}:
+        return err(CompactionError("summarization_failed", f"{label} failed: {response.get('errorMessage') or reason}"))
+    text = "\n".join(str(block.get("text", "")) for block in response.get("content", []) if block.get("type") == "text")
+    if not text.strip():
+        return err(CompactionError("summarization_failed", f"{label} returned an empty summary"))
+    return ok(text)
 
 
 async def generate_summary(
@@ -342,17 +392,7 @@ async def generate_summary(
     response = await _complete_simple(
         models, model, {"systemPrompt": SUMMARIZATION_SYSTEM_PROMPT, "messages": messages}, options
     )
-    stop_reason = response.get("stopReason", response.get("stop_reason"))
-    if stop_reason == "aborted":
-        return err(CompactionError("aborted", response.get("errorMessage") or "Summarization aborted"))
-    if stop_reason == "error":
-        return err(
-            CompactionError(
-                "summarization_failed", f"Summarization failed: {response.get('errorMessage') or 'Unknown error'}"
-            )
-        )
-    text = "\n".join(str(block.get("text", "")) for block in response.get("content", []) if block.get("type") == "text")
-    return ok(text)
+    return _summary_text(response, "Summarization")
 
 
 def _extract_file_operations(
@@ -456,19 +496,7 @@ async def _generate_turn_prefix_summary(
     if _model_value(model, "reasoning", "reasoning", False) and thinking_level and thinking_level != "off":
         options["reasoning"] = thinking_level
     response = await _complete_simple(models, model, context, options)
-    reason = response.get("stopReason", response.get("stop_reason"))
-    if reason == "aborted":
-        return err(CompactionError("aborted", response.get("errorMessage") or "Turn prefix summarization aborted"))
-    if reason == "error":
-        return err(
-            CompactionError(
-                "summarization_failed",
-                f"Turn prefix summarization failed: {response.get('errorMessage') or 'Unknown error'}",
-            )
-        )
-    return ok(
-        "\n".join(str(block.get("text", "")) for block in response.get("content", []) if block.get("type") == "text")
-    )
+    return _summary_text(response, "Turn prefix summarization")
 
 
 async def compact(

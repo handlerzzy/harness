@@ -10,7 +10,7 @@ from ..abort import AbortController, AbortSignal
 from ..agent_loop import run_agent_loop
 from ..types import AgentContext, AgentMessage
 from .compaction.branch_summarization import collect_entries_for_branch_summary, generate_branch_summary
-from .compaction.compaction import DEFAULT_COMPACTION_SETTINGS, prepare_compaction
+from .compaction.compaction import DEFAULT_COMPACTION_SETTINGS, estimate_request_context, prepare_compaction
 from .compaction.compaction import compact as compact_session
 from .messages import convert_to_llm
 from .prompt_templates import format_prompt_template_invocation
@@ -48,14 +48,6 @@ def _create_failure_message(model: Any, error: object, aborted: bool) -> AgentMe
         "stopReason": "aborted" if aborted else "error",
         "errorMessage": str(error),
         "timestamp": now_ms(),
-        "usage": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0,
-            "totalTokens": 0,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
-        },
     }
 
 
@@ -182,6 +174,7 @@ class AgentHarness:
         self._validate_unique_names([str(_field(tool, "name")) for tool in tools], "Duplicate tool name(s)")
         self._tools = {str(_field(tool, "name")): tool for tool in tools}
         self._model = options["model"]
+        self._compaction_options = dict(options.get("compactionSettings", options.get("compaction_settings")) or {})
         thinking_level = options.get("thinkingLevel", options.get("thinking_level"))
         self._thinking_level = "off" if thinking_level is None else thinking_level
         explicit_active = options.get("activeToolNames", options.get("active_tool_names"))
@@ -286,9 +279,8 @@ class AgentHarness:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
         self._idle_future = future
-        controller = AbortController() if self._phase == "turn" else None
-        if controller is not None:
-            self._run_abort_controller = controller
+        controller = AbortController()
+        self._run_abort_controller = controller
 
         def finish() -> None:
             if not future.done():
@@ -344,6 +336,7 @@ class AgentHarness:
 
     def _create_stream_fn(self, get_turn_state: Callable[[], Mapping[str, Any]]) -> Callable[..., Any]:
         async def stream(model: Any, context: dict[str, Any], stream_options: dict[str, Any]) -> Any:
+            await self._manage_context(model, context)
             turn_state = get_turn_state()
             request_options = await self._emit_before_provider_request(
                 model, turn_state["sessionId"], turn_state["streamOptions"]
@@ -383,6 +376,54 @@ class AgentHarness:
             return await maybe_await(method(model, context, provider_options))
 
         return stream
+
+    @staticmethod
+    def _context_usage(context: Mapping[str, Any], branch: list[dict[str, Any]], model: Any) -> dict[str, Any]:
+        boundary = next((i for i in range(len(branch) - 1, -1, -1) if branch[i]["type"] == "compaction"), -1)
+        stale = (
+            [
+                entry["message"]
+                for entry in branch[:boundary]
+                if entry["type"] == "message" and "usage" in entry["message"]
+            ]
+            if boundary >= 0
+            else []
+        )
+        messages = []
+        for message in context["messages"]:
+            # Kept messages retain their historical usage in Session, but that
+            # usage describes the old prompt. Ignore it for the new context.
+            different_model = message.get("role") == "assistant" and (
+                message.get("model") != _field(model, "id") or message.get("provider") != _field(model, "provider")
+            )
+            if "usage" in message and (message in stale or different_model):
+                message = {key: value for key, value in message.items() if key != "usage"}
+            messages.append(message)
+        return estimate_request_context({**context, "messages": messages})
+
+    async def _manage_context(self, model: Any, context: dict[str, Any]) -> None:
+        window = _field(model, "context_window", "contextWindow", 0)
+        output = _field(model, "max_tokens", "maxTokens", 0)
+        if not window or not output:
+            return  # Preserve injected models without explicit limits.
+        if window <= output:
+            raise AgentHarnessError("compaction", "Model output limit leaves no input budget")
+        settings = self._compaction_settings()
+        usage = self._context_usage(context, await self._session.get_branch(), model)
+        if usage["tokens"] <= window - settings["reserveTokens"]:
+            return
+        if settings["enabled"]:
+            await self._compact_context(automatic=True, request_context=context, usage=usage)
+            messages = (await self._session.build_context())["messages"]
+            result = await self._emit_hook({"type": "context", "messages": list(messages)})
+            context["messages"] = convert_to_llm(
+                result["messages"] if result and result.get("messages") is not None else messages
+            )
+            usage = self._context_usage(context, await self._session.get_branch(), model)
+        if usage["tokens"] > window - output:
+            raise AgentHarnessError(
+                "compaction", "Context exceeds model input budget after compaction or with compaction disabled"
+            )
 
     async def _drain_queued_messages(self, queue: list[AgentMessage], mode: str) -> list[AgentMessage]:
         count = len(queue) if mode == "all" else min(1, len(queue))
@@ -715,11 +756,63 @@ class AgentHarness:
         if self._phase != "idle":
             raise AgentHarnessError("busy", "compact() requires idle harness")
         self._phase = "compaction"
+        finish = self._start_run_future()
+        try:
+            return await self._compact_context(custom_instructions)
+        finally:
+            self._phase = "idle"
+            finish()
+
+    def _compaction_settings(self) -> dict[str, Any]:
+        window = _field(self._model, "context_window", "contextWindow", 0)
+        output = _field(self._model, "max_tokens", "maxTokens", 0)
+        settings = dict(DEFAULT_COMPACTION_SETTINGS)
+        if window and output and window > output:
+            budget = window - output
+            settings.update(
+                reserveTokens=output + min(16384, max(1, budget // 5)),
+                keepRecentTokens=min(20000, max(1, budget // 4)),
+            )
+        aliases = {"reserve_tokens": "reserveTokens", "keep_recent_tokens": "keepRecentTokens"}
+        settings.update({aliases.get(str(key), str(key)): value for key, value in self._compaction_options.items()})
+        if not isinstance(settings["enabled"], bool):
+            raise AgentHarnessError("invalid_argument", "Compaction enabled must be a boolean")
+        for name in ("reserveTokens", "keepRecentTokens"):
+            value = settings[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise AgentHarnessError("invalid_argument", f"Compaction {name} must be a positive integer")
+        if window and output and not output <= settings["reserveTokens"] < window:
+            raise AgentHarnessError(
+                "invalid_argument", "Compaction reserveTokens must cover output and be below contextWindow"
+            )
+        return settings
+
+    async def _compact_context(
+        self,
+        custom_instructions: str | None = None,
+        *,
+        automatic: bool = False,
+        request_context: Mapping[str, Any] | None = None,
+        usage: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        controller = self._run_abort_controller or AbortController()
+        reason = "threshold" if automatic else "manual"
+        await self._emit_own({"type": "compaction_start", "reason": reason})
         try:
             if self._model is None:
                 raise AgentHarnessError("invalid_state", "No model set for compaction")
             branch_entries = await self._session.get_branch()
-            preparation_result = prepare_compaction(branch_entries, DEFAULT_COMPACTION_SETTINGS)
+            settings = self._compaction_settings()
+            if request_context is None:
+                state = await self._create_turn_state()
+                request_context = {
+                    "systemPrompt": state["systemPrompt"],
+                    "tools": state["activeTools"],
+                    "messages": convert_to_llm(state["messages"]),
+                }
+            if usage is None:
+                usage = self._context_usage(request_context, branch_entries, self._model)
+            preparation_result = prepare_compaction(branch_entries, settings)
             if not preparation_result["ok"]:
                 raise preparation_result["error"]
             preparation = preparation_result["value"]
@@ -731,7 +824,7 @@ class AgentHarness:
                     "preparation": preparation,
                     "branchEntries": branch_entries,
                     "customInstructions": custom_instructions,
-                    "signal": AbortController().signal,
+                    "signal": controller.signal,
                 }
             )
             if hook_result and hook_result.get("cancel"):
@@ -746,12 +839,23 @@ class AgentHarness:
                     self.models,
                     self._model,
                     custom_instructions,
-                    None,
+                    controller.signal,
                     self._thinking_level,
                 )
                 if not result["ok"]:
                     raise result["error"]
                 result_value = result["value"]
+            controller.signal.throw_if_aborted()
+            result_value = {
+                **result_value,
+                "tokensBefore": usage["tokens"],
+                "details": {
+                    **(result_value.get("details") or {}),
+                    "contextUsage": dict(usage),
+                    "reason": reason,
+                    "settings": dict(settings),
+                },
+            }
             entry_id = await self._session.append_compaction(
                 result_value["summary"],
                 result_value["firstKeptEntryId"],
@@ -764,13 +868,32 @@ class AgentHarness:
                 await self._emit_own(
                     {"type": "session_compact", "compactionEntry": entry, "fromHook": provided is not None}
                 )
+            window = _field(self._model, "context_window", "contextWindow", 0)
+            output = _field(self._model, "max_tokens", "maxTokens", 0)
+            if window and output:
+                compacted_context = {
+                    **request_context,
+                    "messages": convert_to_llm((await self._session.build_context())["messages"]),
+                }
+                after = self._context_usage(compacted_context, await self._session.get_branch(), self._model)
+                if after["tokens"] > window - output:
+                    raise CompactionError(
+                        "context_overflow", "Context still exceeds model input budget after compaction"
+                    )
+            await self._emit_own({"type": "compaction_end", "reason": reason, "result": result_value, "aborted": False})
             return result_value
         except BaseException as error:
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
+            await self._emit_own(
+                {
+                    "type": "compaction_end",
+                    "reason": reason,
+                    "errorMessage": str(error),
+                    "aborted": controller.signal.aborted,
+                }
+            )
             raise _normalize_harness_error(error, "compaction") from error
-        finally:
-            self._phase = "idle"
 
     async def navigate_tree(self, target_id: str, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self._phase != "idle":

@@ -122,7 +122,10 @@ async def test_long_shell_output_has_readable_complete_log_on_every_outcome(
         return httpx.Response(200, content=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        harness = sdk(tmp_path, client, builtin_tools=True)
+        # The fixture embeds the full output in the generated shell command,
+        # then returns its truncated output. Give this tool-output regression
+        # sufficient context; small-window compaction is covered separately.
+        harness = sdk(tmp_path, client, builtin_tools=True, context_window=128_000)
         events: list[dict[str, Any]] = []
         harness.subscribe(lambda event: events.append(copy.deepcopy(event)))
         task = asyncio.create_task(harness.prompt("Run and inspect output"))

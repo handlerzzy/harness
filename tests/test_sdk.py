@@ -21,12 +21,12 @@ def chunk(text: str = "", finish: str | None = None, **extra: Any) -> dict[str, 
     return {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}], **extra}
 
 
-def sdk(tmp_path: Path, client: httpx.AsyncClient, **options: Any):
+def sdk(tmp_path: Path, client: httpx.AsyncClient, *, context_window: int = 8192, **options: Any):
     return create_harness(
         api_key="test-secret",
         base_url="https://model.example/v1/",
         model_id="test-model",
-        context_window=8192,
+        context_window=context_window,
         max_tokens=123,
         cwd=tmp_path,
         system_prompt="Be helpful.",
