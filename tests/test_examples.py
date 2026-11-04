@@ -98,7 +98,8 @@ async def test_cli_saves_and_reopens_session_in_new_process(tmp_path: Path) -> N
     assert "example-secret" not in path.read_text()
 
 
-async def test_task_example_repairs_verifies_and_reopens_real_jsonl(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fake_verification", [False, True], ids=["real-command", "forged-marker"])
+async def test_task_example_repairs_verifies_and_reopens_real_jsonl(tmp_path: Path, fake_verification: bool) -> None:
     requests: list[dict[str, Any]] = []
     responses = [
         sse(tool_chunk(call(0, '{"path":"calculator.py"}', call_id="read", name="read"), finish="tool_calls")),
@@ -110,8 +111,10 @@ async def test_task_example_repairs_verifies_and_reopens_real_jsonl(tmp_path: Pa
                     2,
                     json.dumps(
                         {
-                            "command": python_command(
-                                "from calculator import add; assert add(2, 3) == 5; print('verified')"
+                            "command": "echo verified"
+                            if fake_verification
+                            else python_command(
+                                "from calculator import add; assert [add(2, 3), add(-4, 1), add(0, 0)] == [5, -3, 0]; print('verified')"
                             )
                         }
                     ),
@@ -134,16 +137,22 @@ async def test_task_example_repairs_verifies_and_reopens_real_jsonl(tmp_path: Pa
         code, out, err = await example(
             "coding_task.py", tmp_path, url, "--cwd", str(tmp_path), "--report", str(report_path)
         )
-    assert code == 0, err
-    assert "PASS" in out
     assert (tmp_path / "calculator.py").read_text() == "def add(a, b):\n    return a + b\n"
     assert (tmp_path / "repair.txt").read_text() == "Fixed addition."
     assert requests[1]["messages"][-1]["content"] == "def add(a, b):\n    return a - b\n"
     results = requests[2]["messages"][-3:]
     assert [message["tool_call_id"] for message in results] == ["edit", "write", "verify"]
     assert "verified" in results[-1]["content"] and "Exit code: 0" in results[-1]["content"]
-    assert requests[3]["messages"][1:-2] == requests[2]["messages"][1:]
     report = json.loads(report_path.read_text())
+    if fake_verification:
+        assert code == 1, out
+        assert report["status"] == "failed"
+        assert report["model_consumed_validation"] is False
+        assert "validation_exit_code" not in report
+        return
+    assert code == 0, err
+    assert "PASS" in out
+    assert requests[3]["messages"][1:-2] == requests[2]["messages"][1:]
     assert report["status"] == "passed"
     assert report["validation_exit_code"] == 0
     assert report["tools"] == ["read", "edit", "write", "bash"]

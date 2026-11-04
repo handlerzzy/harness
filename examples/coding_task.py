@@ -65,20 +65,29 @@ async def task(args: argparse.Namespace, connection: dict[str, Any], report: dic
         raise RuntimeError("Use a fresh directory without calculator.py or repair.txt.")
     (cwd / "calculator.py").write_text(BROKEN, encoding="utf-8")
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(VALIDATE)}"
+    report["validation_command"] = command
     session = await create_session(cwd=cwd, sessions_root=args.sessions_root)
     report["session"] = (await session.get_metadata())["path"]
     print(f"Session: {report['session']}", file=sys.stderr)
     harness = create_harness(**connection, cwd=cwd, session=session, builtin_tools=True)
     successful: list[str] = []
+    bash_commands: dict[str, str] = {}
     verified_calls: set[str] = set()
     consumed = False
 
     def on_event(event: dict[str, Any]) -> None:
         display_event(event)
+        if event["type"] == "tool_execution_start" and event["toolName"] == "bash":
+            bash_commands[event["toolCallId"]] = event["args"].get("command", "")
         if event["type"] == "tool_execution_end" and not event["isError"]:
             successful.append(event["toolName"])
             text = "\n".join(item.get("text", "") for item in event["result"]["content"])
-            if event["toolName"] == "bash" and "verified" in text and "Exit code: 0" in text:
+            if (
+                event["toolName"] == "bash"
+                and bash_commands.pop(event["toolCallId"], None) == command
+                and "verified" in text
+                and "Exit code: 0" in text
+            ):
                 verified_calls.add(event["toolCallId"])
 
     def on_payload(event: dict[str, Any]) -> None:
@@ -104,7 +113,9 @@ async def task(args: argparse.Namespace, connection: dict[str, Any], report: dic
     report["tools"] = successful
     report["model_consumed_validation"] = consumed
     if not {"read", "edit", "write", "bash"}.issubset(successful) or not consumed:
-        raise RuntimeError("Missing successful coding tools or model consumption of the verification result.")
+        raise RuntimeError(
+            "Missing successful coding tools or model consumption of the specified verification command result."
+        )
     if (cwd / "calculator.py").read_text(encoding="utf-8") == BROKEN or not (cwd / "repair.txt").read_text().strip():
         raise RuntimeError("Missing file repair or repair report.")
 
