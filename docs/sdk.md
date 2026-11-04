@@ -2,6 +2,78 @@
 
 本文保留详细的 SDK 行为、工具协议和故障处理说明。项目概览与快速开始见 [README](../README.md)。
 
+## 安装与可运行示例
+
+需要 Python 3.11+。开发时可在源码目录运行 `python -m pip install -e ".[dev]"`。
+发行产物使用 `uv build` 构建，部署环境只需安装 wheel：
+
+```bash
+python -m venv /tmp/aster-app
+/tmp/aster-app/bin/python -m pip install /absolute/path/to/aster_harness-0.1.0-py3-none-any.whl
+```
+
+wheel 包含 SDK 和类型标记，不依赖开发工具。示例保存在源码发行包的 `examples/`，
+运行时保持 `_common.py` 与两个脚本在同一目录；可把整个目录复制到应用环境。
+SDK 调用本身只需要 `from aster_harness import create_harness, create_session, open_session`。
+
+两个示例都从运行环境读取以下变量，不隐式加载 `.env`：
+
+| 变量 | 含义 |
+| --- | --- |
+| `MODEL_API_KEY` | 服务凭据；不写入 Session 或验收报告 |
+| `MODEL_BASE_URL` | Chat Completions API 根地址，不含 `/chat/completions` |
+| `MODEL_ID` | 实际服务提供的模型标识 |
+| `MODEL_CONTEXT_WINDOW` | 模型总上下文窗口，正整数且大于输出限制 |
+| `MODEL_MAX_TOKENS` | 每次生成的输出限制，正整数 |
+| `MODEL_CWD` | 可选工作目录；`--cwd` 优先 |
+| `MODEL_SESSIONS_ROOT` | 可选的新建 JSONL 目录；`--sessions-root` 优先 |
+| `MODEL_SESSION` | `chat.py` 可选的现有 JSONL 路径；`--session` 优先 |
+
+简单命令行示例显示文本增量和实际工具启动事件；默认使用内存 Session。
+通过 `--tools` 启用四个编码工具，通过 `--sessions-root` 新建持久 Session：
+
+```bash
+python examples/chat.py --tools --cwd /tmp/my-project --sessions-root .sessions "读取项目，运行验证命令并按结果回答"
+# 从 stderr 的 Session: 行复制准确路径，在新进程中继续：
+python examples/chat.py --tools --cwd /tmp/my-project --session /absolute/path/to/session.jsonl "刚才验证的结果是什么？"
+```
+
+新建目录与现有 Session 是互斥配置，使用 `--session` 前应取消 `MODEL_SESSIONS_ROOT`。
+相对 JSONL 目录以工作目录为基准；现有 Session 路径以进程目录为基准。
+模型连接、工具开关和工作目录均由当前进程显式提供。
+
+真实任务 Python 示例同时也是显式选择的真实服务验收入口：
+
+```bash
+python examples/coding_task.py --cwd /tmp/new-disposable-project --sessions-root .sessions --report /tmp/aster-live-report.json
+```
+
+它在新目录创建错误的 `calculator.py`，让真实模型依次读取、编辑、写入修复说明、
+执行验证并根据工具结果作结论，再用 `open_session()` 重新组装 Harness 继续提问。
+未指定 cwd 时创建并保留一个临时目录，供检查文件和后续继续；已存在任务文件时拒绝重置。
+示例没有模拟回复，也不会把模型声称成功当作通过：需要四个成功工具的事件、模型消费
+验证结果的后续请求、实际文件修改及独立验证命令的零退出码。独立验证使用宿主提供的
+断言，不使用模型可修改的测试文件，不断言模型的固定措辞。
+每次 prompt 默认限时 180 秒，可通过 `--timeout` 调整；到期会取消活动 Harness。
+
+报告区分 `passed`、`failed` 和配置缺失/非法时的 `not-run`，记录时间、去除凭据和查询参数的
+endpoint、模型、工具、验证输出/退出码和 Session 路径。退出码分别为 0、1、2；Ctrl-C 为 130。
+真实结果与复现步骤见 [验收记录](acceptance.md)。
+
+## Pi 参考与兼容范围
+
+Pi `0.80.10` 对应的固定完整提交是架构参照，按 [ADR 0004](adr/0004-pi-as-reference-with-deliberate-scope.md)
+主动取舍，不承诺逐字段或最新版兼容。
+
+| 范围 | 本项目约定 |
+| --- | --- |
+| 继承 | Agent 循环、统一模型事件语义、工具 hooks/队列、树形 Session、JSONL、资源加载及摘要切分 |
+| 扩展与适配 | Python 公共组装入口、Chat Completions 连接、四个编码工具、显式模型预算、缺省 usage 的压缩估算、有界请求重试、EOF 结算、独立安装验收 |
+| 不承诺 | 全量 Pi API/默认值、厂商扩展、完整模型目录、其他模型协议的现成适配、OAuth/TUI/MCP/RPC/插件系统、隐式资源配置、崩溃后自动重放和跨进程并发写会话 |
+
+本票不改变既有公开 SDK 参数或 Session 格式。历史发行名/导入名变化见
+[迁移说明](migration.md)；继承模块对应见 [PARITY](../PARITY.md)。
+
 ## Quick start
 
 Configure a Chat Completions endpoint and use the public SDK entry point:

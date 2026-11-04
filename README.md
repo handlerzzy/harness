@@ -55,6 +55,17 @@ python examples/chat.py "请用一句话介绍你自己"
 python examples/chat.py --tools --cwd /path/to/workspace "读取 README.md，说明项目的入口与主要模块"
 ```
 
+运行可检查文件结果的完整任务（使用上面的真实模型配置，可能产生服务费用）：
+
+```bash
+python examples/coding_task.py --cwd /tmp/new-aster-task --report /tmp/aster-live-report.json
+```
+
+示例会创建错误文件，让模型读取、修复、执行验证，再重新打开 JSONL Session 继续提问。
+它根据真实工具结果、实际文件和独立验证命令判定成功。目录须没有已有任务文件；不指定
+`--cwd` 时创建临时目录。命令行也支持 `--sessions-root` 保存和 `--session` 重开，详见
+[示例配置](docs/sdk.md#安装与可运行示例)和[验收记录](docs/acceptance.md)。
+
 启用工具后，Agent 可以访问文件并执行 Shell 命令。`cwd` 是路径解析基准；进程隔离和执行权限由宿主应用提供。
 
 ## Python SDK
@@ -145,6 +156,8 @@ src/aster_harness/
     ├── skills.py            # Skill 发现与加载
     └── prompt_templates.py  # 提示模板
 examples/chat.py             # 真实模型的命令行调用示例
+examples/coding_task.py      # 修复、验证及重开会话的真实任务
+scripts/wheel_smoke.py       # 独立 wheel 安装后的公开 SDK 验收
 tests/                       # 运行时、协议和工具回归
 ```
 
@@ -156,18 +169,22 @@ tests/                       # 运行时、协议和工具回归
 
 ```bash
 uv sync --locked --extra dev
-uv run ruff format --check src tests examples
-uv run ruff check src tests examples
-uv run mypy src
+uv run ruff format --check src tests examples scripts
+uv run ruff check src tests examples scripts
+uv run mypy src examples scripts
 uv run pytest -q
 uv build
 ```
 
-测试涵盖事件顺序、工具调度、参数校验、控制队列、Chat Completions 流式协议、取消与请求重试、工具输出处理、会话存储和压缩。CI 配置了 Python 3.11 / 3.12 / 3.13 的检查及构建安装验证。协议测试使用模拟 HTTP 响应，真实模型效果需要在具体后端单独验证。
+测试涵盖事件顺序、工具调度、参数校验、控制队列、Chat Completions 流式协议、取消与请求重试、工具输出处理、会话存储和压缩。普通测试只在 HTTP 边界替换模型，组合验收使用真实工具、文件及 JSONL，不需要凭据或付费请求。CI 配置了 Python 3.11 / 3.12 / 3.13 的检查和独立 wheel 行为验收。
+
+真实服务验收需要显式运行 `uv run pytest --run-live -m live -s`，或直接运行上述任务示例。
+配置缺失时记录为未运行；普通测试通过不能代替真实服务验证。执行范围、结果与独立安装
+命令见 [验收记录](docs/acceptance.md)。
 
 ## 开发方向
 
-- 更多端到端示例与可复现任务评估。
+- 在更多真实 Chat Completions 服务上验证首版范围。
 
 当前定位是单进程可嵌入 SDK。会话恢复用于重建历史，工具副作用的撤销、外部操作的恰好一次执行和多租户隔离需要应用另行设计。
 

@@ -50,6 +50,7 @@ packages = ["src/aster_harness"]
 addopts = "-ra --strict-markers"
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["live: opt-in real Chat Completions service acceptance (requires --run-live)"]
 
 [tool.ruff]
 line-length = 120

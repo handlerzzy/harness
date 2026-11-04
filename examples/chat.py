@@ -7,57 +7,56 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from typing import Any
 
-from aster_harness import create_harness
+from _common import display_event, model_options
+
+from aster_harness import create_harness, create_session, open_session
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Aster Harness: run a prompt with optional coding tools.")
     parser.add_argument("prompt", help="Task or message to send to the model")
-    parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="Working directory for coding tools")
+    parser.add_argument("--cwd", type=Path, default=Path(os.environ.get("MODEL_CWD", ".")), help="Working directory")
     parser.add_argument("--tools", action="store_true", help="Enable read/write/edit/bash tools")
+    sessions = parser.add_mutually_exclusive_group()
+    sessions.add_argument(
+        "--session", type=Path, default=os.environ.get("MODEL_SESSION"), help="Reopen a JSONL Session"
+    )
+    sessions.add_argument(
+        "--sessions-root", type=Path, default=os.environ.get("MODEL_SESSIONS_ROOT"), help="Save a new JSONL Session"
+    )
     return parser.parse_args()
 
 
 async def run(args: argparse.Namespace) -> int:
-    required = ("MODEL_API_KEY", "MODEL_BASE_URL", "MODEL_ID", "MODEL_CONTEXT_WINDOW", "MODEL_MAX_TOKENS")
-    missing = [name for name in required if not os.environ.get(name)]
-    if missing:
-        print(f"Missing environment variables: {', '.join(missing)}. See README.md.", file=sys.stderr)
+    try:
+        connection = model_options()
+    except ValueError as error:
+        print(error, file=sys.stderr)
         return 2
     if not args.cwd.is_dir():
         print(f"Working directory does not exist: {args.cwd}", file=sys.stderr)
         return 2
-    try:
-        context_window = int(os.environ["MODEL_CONTEXT_WINDOW"])
-        max_tokens = int(os.environ["MODEL_MAX_TOKENS"])
-        if context_window <= 0 or max_tokens <= 0:
-            raise ValueError
-    except ValueError:
-        print("MODEL_CONTEXT_WINDOW and MODEL_MAX_TOKENS must be positive integers.", file=sys.stderr)
+    if args.session and args.sessions_root:
+        print("Choose either MODEL_SESSION/--session or MODEL_SESSIONS_ROOT/--sessions-root.", file=sys.stderr)
         return 2
-
+    session = (
+        await open_session(args.session)
+        if args.session
+        else await create_session(cwd=args.cwd, sessions_root=args.sessions_root)
+    )
+    metadata = await session.get_metadata()
+    if metadata.get("path"):
+        print(f"Session: {metadata['path']}", file=sys.stderr)
     harness = create_harness(
-        api_key=os.environ["MODEL_API_KEY"],
-        base_url=os.environ["MODEL_BASE_URL"],
-        model_id=os.environ["MODEL_ID"],
-        context_window=context_window,
-        max_tokens=max_tokens,
+        **connection,
         cwd=args.cwd,
         builtin_tools=args.tools,
+        session=session,
         system_prompt="You are a concise assistant. Use tool results to support your answers.",
     )
 
-    def on_event(event: dict[str, Any]) -> None:
-        if event["type"] == "message_update":
-            update = event["assistantMessageEvent"]
-            if update["type"] == "text_delta":
-                print(update["delta"], end="", flush=True)
-        elif event["type"] == "tool_execution_start":
-            print(f"\n[tool] {event['toolName']}", file=sys.stderr)
-
-    unsubscribe = harness.subscribe(on_event)
+    unsubscribe = harness.subscribe(display_event)
     try:
         result = await harness.prompt(args.prompt)
     finally:
