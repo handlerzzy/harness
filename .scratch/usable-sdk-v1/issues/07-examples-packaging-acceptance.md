@@ -33,3 +33,4 @@
 - 打包与 CI：构建 wheel/源码包，确认源码包含示例、共享配置及 wheel 验收脚本、wheel 含 py.typed。独立 Python 3.11 环境只安装 wheel 和运行依赖，从 `/tmp` 使用 `python -I` 验证公开 SDK、可控 HTTP、真实 read、JSONL 和重开；3.12/3.13 独立环境重复通过。CI 构建安装与完整测试均覆盖 3.11/3.12/3.13，格式/lint 增加 scripts，严格类型增加 examples/scripts。
 - 完整本地回归：Python 3.11.16、3.12.3、3.13.13 均 **331 passed、1 skipped**；三个版本的格式/lint 与严格 mypy 均通过（65 格式文件、43 类型文件）。3.12/3.13 使用安装后的 wheel 运行；仅 live 验收因未显式启用而跳过。当前环境最新 pytest-asyncio 在 3.12/3.13 提示默认 fixture loop scope 的弃用预告，不影响结果。
 - 真实服务实际结果：显式运行 `pytest --run-live -m live -s -q`，因 MODEL_API_KEY/MODEL_BASE_URL/MODEL_ID/MODEL_CONTEXT_WINDOW/MODEL_MAX_TOKENS 均缺失，实际为 **not-run / 1 skipped**，没有连接任何真实 endpoint 或付费模型，不能宣称真实服务通过。原始报告见 `docs/acceptance-live.json`，范围与复现步骤见 `docs/acceptance.md`。依照验收标准将“缺配置明确记录未运行”视为交付完成，不把离线通过冒充真实通过。
+- 归档复核修正：检查实际 sdist 成员发现 Hatch 默认包含无关的未跟踪工作目录；在 pyproject 中显式列出 SDK、测试、示例、脚本、文档和本功能规格等交付文件，重建后确认无关目录已排除，不修改用户目录内容。

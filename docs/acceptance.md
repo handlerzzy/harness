@@ -44,6 +44,7 @@ cd "$SDK_CHECK_DIR"
 存在。验收调用正式 SDK，经 `httpx.MockTransport` 的 HTTP 边界执行真实 read 工具，
 把工具结果返回给模型，保存 JSONL，再打开后继续对话；不只是验证 import。
 源码包包含 `examples/`、共享配置文件及 `scripts/wheel_smoke.py`。
+sdist 在 `pyproject.toml` 中显式列出项目交付目录与文件，避免把无关工作区内容带入源码归档。
 CI 对 Linux 上 Python 3.11 / 3.12 / 3.13 分别运行测试、类型/格式/lint、构建及安装验收。
 
 ## 显式真实服务验收
