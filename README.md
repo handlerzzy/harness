@@ -68,6 +68,22 @@ python examples/coding_task.py --cwd /tmp/new-aster-task --report /tmp/aster-liv
 
 启用工具后，Agent 可以访问文件并执行 Shell 命令。`cwd` 是路径解析基准；进程隔离和执行权限由宿主应用提供。
 
+## 受限仓库任务
+
+Linux 上安装发行包后，可使用 Docker 和 Git 在一次性任务副本中运行单 Agent。镜像必须预装项目依赖并以本机固定的 `sha256:` 镜像 ID 指定；容器禁网，模型请求由宿主发出。任务目录必须位于源仓库之外。
+
+```bash
+export ASTER_API_KEY="your-api-key"
+aster-task --repository /path/to/repo --output /path/to/task-results \
+  --image sha256:IMAGE_ID --goal '修改代码并运行项目测试' \
+  --base-url https://your-endpoint.example/v1 --model your-model-id \
+  --context-window 128000 --max-tokens 2048
+```
+
+启动时选定的仓库内容（包括未提交和未跟踪文件，排除根目录 `.git`）保存在 `baseline.tar`；源仓库不被修改。每次任务在产物目录下创建独立子目录，保存 `report.json`、`events.jsonl`、Session、工作区、命令日志和相对于该基线的 `changes.patch`。Git 补丁无法表示空目录或特殊文件；遇到此类情况会保留可导出的工作区并报告补丁不可用。取消时尽力保存运行中快照，并将对应补丁标记为不完整。可用 `aster-task --help` 查看输出和工作区限额。
+
+报告分别记录 Agent 终止原因、普通 Shell 命令结果和产物可用性；命令通过不代表独立验收通过。CLI 在任务完成、补丁和 Session 完整、至少运行一个命令且所有命令成功时返回 0；取消返回 130，其余情况返回非零值。产物保留在本地，可能包含仓库内容和任务输出，应按本地数据管理。
+
 ## Python SDK
 
 ```python

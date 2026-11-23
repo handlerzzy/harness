@@ -27,6 +27,9 @@ dependencies = [
   "PyYAML>=6.0,<7",
 ]
 
+[project.scripts]
+aster-task = "aster_harness.task_cli:main"
+
 [project.optional-dependencies]
 dev = [
   "mypy>=1.16,<2",

@@ -1,0 +1,104 @@
+"""Command-line entry point for isolated repository tasks."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import dataclasses
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+from .repository_task import TaskConfig, _redact, start_task
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Run one repository task in a restricted Docker copy")
+    p.add_argument("--repository", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--image", required=True, help="Fixed Docker image sha256 ID")
+    p.add_argument("--goal", required=True)
+    p.add_argument("--base-url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--context-window", type=int, required=True)
+    p.add_argument("--max-tokens", type=int, required=True)
+    p.add_argument("--output-bytes", type=int, default=2 * 1024**2)
+    p.add_argument("--workspace-bytes", type=int, default=64 * 1024**2)
+    p.add_argument("--command-timeout", type=float, default=60)
+    return p
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, indent=2, default=str)
+
+
+async def run(args: argparse.Namespace, api_key: str) -> int:
+    task = await start_task(
+        TaskConfig(
+            repository=args.repository,
+            storage_dir=args.output,
+            image=args.image,
+            goal=args.goal,
+            api_key=api_key,
+            base_url=args.base_url,
+            model_id=args.model,
+            context_window=args.context_window,
+            max_tokens=args.max_tokens,
+            output_bytes=args.output_bytes,
+            workspace_bytes=args.workspace_bytes,
+            command_timeout=args.command_timeout,
+        )
+    )
+
+    def progress(event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind in {"task_start", "task_end", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end"}:
+            name = str(event.get("toolName") or "").replace(api_key, "[redacted]")
+            print(f"{kind} {name}".rstrip(), file=sys.stderr, flush=True)
+
+    task.subscribe(progress)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, lambda: asyncio.create_task(task.cancel()))
+    try:
+        result = await task.result()
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+    report = _json(_redact(dataclasses.asdict(result), api_key))
+    print(report)
+    failed_command = any(command.get("status") != "passed" for command in result.commands)
+    if result.reason == "cancelled":
+        return 130
+    if (
+        result.reason != "completed"
+        or result.patch is None
+        or not result.patch_complete
+        or result.patch.stat().st_size == 0
+        or result.session is None
+        or result.report is None
+        or not result.commands
+        or failed_command
+    ):
+        return 1
+    return 0
+
+
+def main() -> int:
+    p = parser()
+    args = p.parse_args()
+    api_key = os.environ.get("ASTER_API_KEY")
+    if not api_key:
+        p.error("ASTER_API_KEY must be set")
+    try:
+        return asyncio.run(run(args, api_key))
+    except (ValueError, OSError) as exc:
+        print(f"error: {str(exc).replace(api_key, '[redacted]')}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

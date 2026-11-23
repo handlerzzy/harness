@@ -220,13 +220,30 @@ async def run_docker(
 class DockerTaskEnv:
     cwd = "/workspace"
 
-    def __init__(self, container: str, *, output_limit: int, command_timeout: float) -> None:
+    def __init__(
+        self, container: str, *, output_limit: int, command_timeout: float, workspace_limit: int = 64 * 1024**2
+    ) -> None:
         self.container = container
         self.output_limit = output_limit
         self.command_timeout = command_timeout
+        self.workspace_limit = workspace_limit
+        self.interrupted_archive: bytes | None = None
+        self.interrupted_export_error: str | None = None
+        self.output_paths: list[str] = []
         self.fatal_error: str | None = None
 
     async def stop(self) -> None:
+        try:
+            code, output, error = await run_docker(
+                ["exec", self.container, "tar", "-cf", "-", "-C", "/workspace", "."],
+                limit=self.workspace_limit + 8 * 1024**2,
+                timeout_seconds=min(self.command_timeout, 5),
+            )
+            if code:
+                raise DockerError(error.decode(errors="replace"))
+            self.interrupted_archive = output
+        except Exception as exc:
+            self.interrupted_export_error = str(exc)
         code, _, error = await run_docker(["kill", self.container], timeout_seconds=15)
         if code:
             raise DockerError(f"could not stop task container: {error.decode(errors='replace')}")
@@ -315,7 +332,9 @@ class DockerTaskEnv:
 
     async def create_temp_file(self, options: Mapping[str, Any] | None = None) -> Result[str, FileError]:
         # Capture logs remain within the bounded workspace and use unpredictable names.
-        return ok(f"/workspace/.task-output-{uuid.uuid4().hex}.log")
+        path = f"/workspace/.task-output-{uuid.uuid4().hex}.log"
+        self.output_paths.append(path)
+        return ok(path)
 
     async def exec(
         self, command: str, options: Mapping[str, Any] | None = None

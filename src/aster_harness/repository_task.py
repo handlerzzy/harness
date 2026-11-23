@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import hashlib
 import io
 import json
 import math
@@ -13,15 +15,43 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 import httpx
 
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
+from ._task_patch import create_patch
 from .coding_tools import create_coding_tools
 from .harness.agent_harness import AgentHarness
 from .harness.session import InMemorySessionStorage, Session
 from .harness.types import ExecutionEnv
 from .models import Models
+
+
+def _redact(value: Any, secret: str) -> Any:
+    if isinstance(value, Path):
+        return str(value).replace(secret, "[redacted]")
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, list):
+        return [_redact(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {_redact(key, secret): _redact(item, secret) for key, item in value.items()}
+    return value
+
+
+class _BoundedSessionStorage(InMemorySessionStorage):
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.limit = limit
+        self.size = 0
+
+    async def append_entry(self, entry: Any) -> None:
+        size = len(json.dumps(entry, ensure_ascii=True).encode()) + 1
+        if self.size + size > self.limit:
+            raise ValueError("session exceeds configured storage limit")
+        await super().append_entry(entry)
+        self.size += size
 
 
 @dataclass(frozen=True)
@@ -54,6 +84,20 @@ class TaskResult:
     error: str | None = None
     trace: Path | None = None
     trace_complete: bool = False
+    baseline: Path | None = None
+    patch: Path | None = None
+    patch_error: str | None = None
+    patch_complete: bool = False
+    session: Path | None = None
+    session_error: str | None = None
+    commands: tuple[dict[str, Any], ...] = ()
+    report: Path | None = None
+    report_error: str | None = None
+    baseline_sha256: str | None = None
+    verification: Literal["passed", "failed", "not_run", "incomplete"] = "not_run"
+    change_summary: str | None = None
+    logs: tuple[Path, ...] = ()
+    logs_error: str | None = None
 
 
 class _LimitedBuffer(io.BytesIO):
@@ -98,6 +142,16 @@ def _validate(config: TaskConfig) -> tuple[Path, Path]:
         raise ValueError("task storage must be outside the repository")
     if not config.goal.strip() or not config.model_id.strip() or not config.base_url.strip() or not config.api_key:
         raise ValueError("goal and model configuration must be supplied")
+    parsed_url = urlsplit(config.base_url)
+    if (
+        parsed_url.scheme not in ("http", "https")
+        or not parsed_url.hostname
+        or parsed_url.username
+        or parsed_url.password
+    ):
+        raise ValueError("base_url must be an HTTP(S) URL without credentials")
+    if config.api_key in config.goal or config.api_key in config.base_url:
+        raise ValueError("goal and base_url must not contain the model API credential")
     if (
         not config.image.startswith("sha256:")
         or len(config.image) != 71
@@ -144,6 +198,7 @@ class RepositoryTask:
         self._trace_path: Path | None = None
         self._trace_size = 0
         self._trace_error: str | None = None
+        self._commands: dict[str, dict[str, Any]] = {}
         self._runner = asyncio.create_task(self._run())
 
     def subscribe(self, listener: Callable[[dict[str, Any]], object]) -> Callable[[], None]:
@@ -156,6 +211,27 @@ class RepositoryTask:
         return unsubscribe
 
     def _emit(self, event: dict[str, Any]) -> None:
+        if event.get("toolName") == "bash":
+            call_id = str(event.get("toolCallId"))
+            if event.get("type") == "tool_execution_start":
+                command = str(event.get("args", {}).get("command", ""))
+                self._commands[call_id] = {
+                    "tool_call_id": call_id,
+                    "command": command.replace(self.config.api_key, "[redacted]"),
+                    "status": "running",
+                }
+            elif event.get("type") == "tool_execution_end" and call_id in self._commands:
+                result = event.get("result", {})
+                details = result.get("details", {}) if isinstance(result, dict) else {}
+                exit_code = details.get("exitCode") if isinstance(details, dict) else None
+                if exit_code is None and isinstance(result, dict):
+                    import re
+
+                    match = re.search(r"Exit code: (\d+)", str(result.get("content", "")))
+                    exit_code = int(match.group(1)) if match else None
+                self._commands[call_id].update(
+                    status="failed" if event.get("isError") else "passed", exit_code=exit_code
+                )
         wrapped = {
             "task_id": self.task_id,
             "agent_id": self.agent_id,
@@ -174,6 +250,7 @@ class RepositoryTask:
                     "parent_agent_id",
                     "run_id",
                     "tool_call_id",
+                    "toolName",
                     "reason",
                     "isError",
                 )
@@ -211,15 +288,34 @@ class RepositoryTask:
 
     async def _run(self) -> TaskResult:
         cfg = self.config
-        env = DockerTaskEnv(self.container, output_limit=cfg.output_bytes, command_timeout=cfg.command_timeout)
+        env = DockerTaskEnv(
+            self.container,
+            output_limit=cfg.output_bytes,
+            command_timeout=cfg.command_timeout,
+            workspace_limit=cfg.workspace_bytes,
+        )
         create_attempted = False
         create_confirmed = False
         reason: Literal["completed", "cancelled", "failed", "cleanup_error"] = "failed"
         error: str | None = None
         exported: Path | None = None
+        baseline: Path | None = None
+        patch_path: Path | None = None
+        patch_error: str | None = "workspace was not exported"
+        patch_complete = False
+        session_path: Path | None = None
+        session_error: str | None = "session was not started"
+        session_storage: InMemorySessionStorage | None = None
+        change_summary: str | None = None
+        logs: list[Path] = []
+        logs_error: str | None = None
+        workspace_ready = False
         try:
             task_dir = self.storage / self.task_id
             task_dir.mkdir(parents=True, exist_ok=False)
+            baseline_path = task_dir / "baseline.tar"
+            baseline_path.write_bytes(self.archive)
+            baseline = baseline_path
             trace_path = task_dir / "events.jsonl"
             trace_path.touch(exist_ok=False)
             self._trace_path = trace_path
@@ -296,13 +392,15 @@ class RepositoryTask:
                 data=self.archive,
                 timeout_seconds=cfg.command_timeout,
             )
+            workspace_ready = True
             if self._cancelled:
                 reason = "cancelled"
             else:
+                session_storage = _BoundedSessionStorage(cfg.trace_bytes)
                 harness = AgentHarness(
                     {
                         "env": env,
-                        "session": Session(InMemorySessionStorage()),
+                        "session": Session(session_storage),
                         "models": Models(api_key=cfg.api_key, http_client=cfg.http_client),
                         "model": {
                             "id": cfg.model_id,
@@ -328,21 +426,60 @@ class RepositoryTask:
                 )
                 if reason == "failed":
                     error = str(reply.get("errorMessage") or reply.get("stopReason"))
-            # Export is bounded independently of model-visible output. Tar extraction rejects unsafe links.
-            data = await self._checked(
-                ["exec", self.container, "tar", "-cf", "-", "-C", "/workspace", "."],
-                limit=cfg.workspace_bytes + 8 * 1024**2,
-                timeout_seconds=cfg.command_timeout,
-            )
-            destination = self.storage / self.task_id / "workspace"
-            destination.mkdir(parents=True, exist_ok=False)
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
-                archive.extractall(destination, filter="data")
-            exported = destination
         except Exception as exc:
             reason = "cancelled" if self._cancelled else "failed"
-            error = str(exc)
+            error = str(exc).replace(cfg.api_key, "[redacted]")
         finally:
+            if session_storage is not None:
+                try:
+                    records = await session_storage.get_entries()
+                    data = json.dumps(_redact(records, cfg.api_key), ensure_ascii=True).encode()
+                    if len(data) > cfg.trace_bytes:
+                        raise ValueError("session exceeds configured storage limit")
+                    session_path = task_dir / "session.json"
+                    session_path.write_bytes(data)
+                    session_error = None
+                except Exception as exc:
+                    session_path = None
+                    session_error = str(exc).replace(cfg.api_key, "[redacted]")
+            if workspace_ready:
+                try:
+                    # Export is bounded independently of model-visible output.
+                    if env.interrupted_archive is not None:
+                        data = env.interrupted_archive
+                    elif env.interrupted_export_error is not None:
+                        raise DockerError("interrupted export failed: " + env.interrupted_export_error)
+                    else:
+                        data = await self._checked(
+                            ["exec", self.container, "tar", "-cf", "-", "-C", "/workspace", "."],
+                            limit=cfg.workspace_bytes + 8 * 1024**2,
+                            timeout_seconds=cfg.command_timeout,
+                        )
+                    destination = self.storage / self.task_id / "workspace"
+                    destination.mkdir(parents=True, exist_ok=False)
+                    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+                        archive.extractall(destination, filter="data")
+                    exported = destination
+                    for container_path in env.output_paths:
+                        source_log = destination / Path(container_path).name
+                        if not source_log.is_file() or source_log.is_symlink():
+                            raise ValueError("command log is unavailable or is not a regular file")
+                        log_dir = task_dir / "logs"
+                        log_dir.mkdir(exist_ok=True)
+                        target_log = log_dir / source_log.name
+                        source_log.replace(target_log)
+                        logs.append(target_log)
+                    candidate = task_dir / "changes.patch"
+                    change_summary = (
+                        await asyncio.to_thread(create_patch, baseline_path, destination, candidate, cfg.output_bytes)
+                    ).replace(cfg.api_key, "[redacted]")
+                    patch_path = candidate
+                    patch_complete = env.interrupted_archive is None
+                    patch_error = None if patch_complete else "snapshot was captured while a command was running"
+                except Exception as exc:
+                    patch_error = str(exc).replace(cfg.api_key, "[redacted]")
+                    if len(logs) < len(env.output_paths):
+                        logs_error = "one or more command logs could not be exported"
             if create_attempted:
                 try:
                     await run_docker(["rm", "-f", self.container], timeout_seconds=30)
@@ -363,14 +500,46 @@ class RepositoryTask:
                 if reason != "cleanup_error":
                     reason = "failed"
                 error = f"{error}; {self._trace_error}" if error else self._trace_error
-        return TaskResult(
+        commands = tuple(self._commands.values())
+        verification: Literal["passed", "failed", "not_run", "incomplete"] = "not_run"
+        if commands:
+            verification = "failed" if any(command["status"] == "failed" for command in commands) else "passed"
+            if any(command["status"] == "running" for command in commands):
+                verification = "incomplete"
+        if error:
+            error = error.replace(cfg.api_key, "[redacted]")
+        result = TaskResult(
             self.task_id,
             reason,
             exported,
             error,
             self._trace_path,
             self._trace_error is None and self._trace_path is not None,
+            baseline,
+            patch_path,
+            patch_error,
+            patch_complete,
+            session_path,
+            session_error,
+            commands,
+            baseline_sha256=hashlib.sha256(self.archive).hexdigest() if baseline else None,
+            verification=verification,
+            change_summary=change_summary,
+            logs=tuple(logs),
+            logs_error=logs_error,
         )
+        try:
+            report_path = self.storage / self.task_id / "report.json"
+            report_result = dataclasses.replace(result, report=report_path)
+            report_data = json.dumps(
+                _redact(dataclasses.asdict(report_result), cfg.api_key), default=str, ensure_ascii=True, indent=2
+            )
+            if len(report_data.encode()) > cfg.trace_bytes:
+                raise ValueError("task report exceeds configured storage limit")
+            report_path.write_text(report_data, encoding="utf-8")
+            return report_result
+        except Exception as exc:
+            return dataclasses.replace(result, report_error=str(exc).replace(cfg.api_key, "[redacted]"))
 
 
 async def start_task(config: TaskConfig) -> RepositoryTask:
