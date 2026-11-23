@@ -21,6 +21,7 @@ import httpx
 
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
 from ._task_patch import create_patch
+from .abort import AbortController
 from .coding_tools import create_coding_tools
 from .harness.agent_harness import AgentHarness
 from .harness.session import InMemorySessionStorage, Session
@@ -33,11 +34,21 @@ def _redact(value: Any, secret: str) -> Any:
         return str(value).replace(secret, "[redacted]")
     if isinstance(value, str):
         return value.replace(secret, "[redacted]")
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_redact(item, secret) for item in value]
     if isinstance(value, dict):
         return {_redact(key, secret): _redact(item, secret) for key, item in value.items()}
     return value
+
+
+def _contains_secret(value: Any, secret: str) -> bool:
+    if isinstance(value, str):
+        return secret in value
+    if isinstance(value, (list, tuple)):
+        return any(_contains_secret(item, secret) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_secret(key, secret) or _contains_secret(item, secret) for key, item in value.items())
+    return False
 
 
 class _BoundedSessionStorage(InMemorySessionStorage):
@@ -74,6 +85,7 @@ class TaskConfig:
     output_bytes: int = 2 * 1024**2
     trace_bytes: int = 2 * 1024**2
     command_timeout: float = 60
+    verification_command: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,8 +162,10 @@ def _validate(config: TaskConfig) -> tuple[Path, Path]:
         or parsed_url.password
     ):
         raise ValueError("base_url must be an HTTP(S) URL without credentials")
-    if config.api_key in config.goal or config.api_key in config.base_url:
-        raise ValueError("goal and base_url must not contain the model API credential")
+    if any(config.api_key in value for value in (config.goal, config.base_url, config.verification_command or "")):
+        raise ValueError("goal, base_url and verification command must not contain the model API credential")
+    if config.verification_command is not None and not config.verification_command.strip():
+        raise ValueError("verification command must not be empty")
     if (
         not config.image.startswith("sha256:")
         or len(config.image) != 71
@@ -195,10 +209,12 @@ class RepositoryTask:
         self._listeners: list[Callable[[dict[str, Any]], object]] = []
         self._harness: AgentHarness | None = None
         self._cancelled = False
+        self._verification_abort = AbortController()
         self._trace_path: Path | None = None
         self._trace_size = 0
         self._trace_error: str | None = None
         self._commands: dict[str, dict[str, Any]] = {}
+        self._command_log_size = 0
         self._runner = asyncio.create_task(self._run())
 
     def subscribe(self, listener: Callable[[dict[str, Any]], object]) -> Callable[[], None]:
@@ -232,6 +248,20 @@ class RepositoryTask:
                 self._commands[call_id].update(
                     status="failed" if event.get("isError") else "passed", exit_code=exit_code
                 )
+                try:
+                    if self._trace_path is None:
+                        raise ValueError("task storage is unavailable")
+                    payload = json.dumps(_redact(result, self.config.api_key), ensure_ascii=True).encode()
+                    if self._command_log_size + len(payload) > self.config.trace_bytes:
+                        raise ValueError("command logs exceed configured storage limit")
+                    log_dir = self._trace_path.parent / "logs"
+                    log_dir.mkdir(exist_ok=True)
+                    log_path = log_dir / ("command-" + hashlib.sha256(call_id.encode()).hexdigest() + ".json")
+                    log_path.write_bytes(payload)
+                    self._command_log_size += len(payload)
+                    self._commands[call_id]["log"] = str(log_path).replace(self.config.api_key, "[redacted]")
+                except Exception as exc:
+                    self._commands[call_id]["log_error"] = str(exc).replace(self.config.api_key, "[redacted]")
         wrapped = {
             "task_id": self.task_id,
             "agent_id": self.agent_id,
@@ -255,7 +285,7 @@ class RepositoryTask:
                     "isError",
                 )
             }
-            data = (json.dumps(record, ensure_ascii=True) + "\n").encode()
+            data = (json.dumps(_redact(record, self.config.api_key), ensure_ascii=True) + "\n").encode()
             if self._trace_size + len(data) > self.config.trace_bytes:
                 self._trace_error = "task trace exceeds configured storage limit"
             else:
@@ -274,6 +304,7 @@ class RepositoryTask:
 
     async def cancel(self) -> None:
         self._cancelled = True
+        self._verification_abort.abort()
         if self._harness:
             await self._harness.abort()
 
@@ -415,6 +446,14 @@ class RepositoryTask:
                     }
                 )
                 self._harness = harness
+                harness.on(
+                    "tool_call",
+                    lambda event: (
+                        {"block": True, "reason": "tool input contains model credential"}
+                        if _contains_secret(event.get("input"), cfg.api_key)
+                        else None
+                    ),
+                )
                 harness.subscribe(self._emit)
                 reply = await harness.prompt(cfg.goal)
                 if self._trace_error:
@@ -426,6 +465,42 @@ class RepositoryTask:
                 )
                 if reason == "failed":
                     error = str(reply.get("errorMessage") or reply.get("stopReason"))
+                if reason == "completed" and cfg.verification_command:
+                    verify_id = "verification-" + uuid.uuid4().hex
+                    self._emit(
+                        {
+                            "type": "tool_execution_start",
+                            "toolName": "bash",
+                            "toolCallId": verify_id,
+                            "args": {"command": cfg.verification_command},
+                        }
+                    )
+                    self._commands[verify_id]["verification"] = True
+                    execution = await env.exec(
+                        cfg.verification_command, {"abortSignal": self._verification_abort.signal}
+                    )
+                    if execution["ok"]:
+                        value = execution["value"]
+                        exit_code = value["exitCode"]
+                        tool_result = {
+                            "content": [{"type": "text", "text": value["stdout"] + value["stderr"]}],
+                            "details": {"exitCode": exit_code},
+                        }
+                        failed = exit_code != 0
+                    else:
+                        tool_result = {"content": [{"type": "text", "text": str(execution["error"])}], "details": {}}
+                        failed = True
+                    self._emit(
+                        {
+                            "type": "tool_execution_end",
+                            "toolName": "bash",
+                            "toolCallId": verify_id,
+                            "result": tool_result,
+                            "isError": failed,
+                        }
+                    )
+                    if self._cancelled:
+                        reason = "cancelled"
         except Exception as exc:
             reason = "cancelled" if self._cancelled else "failed"
             error = str(exc).replace(cfg.api_key, "[redacted]")
@@ -502,9 +577,12 @@ class RepositoryTask:
                 error = f"{error}; {self._trace_error}" if error else self._trace_error
         commands = tuple(self._commands.values())
         verification: Literal["passed", "failed", "not_run", "incomplete"] = "not_run"
-        if commands:
-            verification = "failed" if any(command["status"] == "failed" for command in commands) else "passed"
-            if any(command["status"] == "running" for command in commands):
+        verification_commands = [command for command in commands if command.get("verification")]
+        if verification_commands:
+            verification = (
+                "failed" if any(command["status"] == "failed" for command in verification_commands) else "passed"
+            )
+            if any(command["status"] == "running" for command in verification_commands):
                 verification = "incomplete"
         if error:
             error = error.replace(cfg.api_key, "[redacted]")

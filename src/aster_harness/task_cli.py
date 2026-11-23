@@ -25,6 +25,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model", required=True)
     p.add_argument("--context-window", type=int, required=True)
     p.add_argument("--max-tokens", type=int, required=True)
+    p.add_argument("--verify", required=True, help="Ordinary verification command to run in the task copy")
     p.add_argument("--output-bytes", type=int, default=2 * 1024**2)
     p.add_argument("--workspace-bytes", type=int, default=64 * 1024**2)
     p.add_argument("--command-timeout", type=float, default=60)
@@ -50,11 +51,14 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             output_bytes=args.output_bytes,
             workspace_bytes=args.workspace_bytes,
             command_timeout=args.command_timeout,
+            verification_command=args.verify,
         )
     )
 
     def progress(event: dict[str, Any]) -> None:
         kind = event.get("type")
+        if kind == "message_start" and event.get("message", {}).get("role") == "assistant":
+            print("model response", file=sys.stderr, flush=True)
         if kind in {"task_start", "task_end", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end"}:
             name = str(event.get("toolName") or "").replace(api_key, "[redacted]")
             print(f"{kind} {name}".rstrip(), file=sys.stderr, flush=True)
@@ -80,6 +84,8 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
         or result.patch.stat().st_size == 0
         or result.session is None
         or result.report is None
+        or result.verification != "passed"
+        or any("log_error" in command for command in result.commands)
         or not result.commands
         or failed_command
     ):

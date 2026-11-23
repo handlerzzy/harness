@@ -91,7 +91,7 @@ async def test_task_blocks_host_paths_network_and_model_credentials(tmp_path: Pa
         "import os,socket; "
         "s=socket.socket(); s.settimeout(1); "
         f"print('network=',s.connect_ex(('127.0.0.1',{port}))); "
-        "print('credential=', 'model-credential-sentinel' in str(dict(os.environ))); "
+        f"print('credential=', ''.join(map(chr, {list(map(ord, 'model-credential-sentinel'))})) in str(dict(os.environ))); "
         "print('socket=',os.path.exists('/var/run/docker.sock'))"
     )
     command = f"python -c {shlex.quote(probe)}; rm escape"

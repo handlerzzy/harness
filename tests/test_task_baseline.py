@@ -170,7 +170,7 @@ async def test_failed_command_and_unrepresentable_changes_have_distinct_states(t
     replies = [
         sse(
             tool_chunk(
-                call(0, json.dumps({"command": "mkdir empty; exit 7"}), call_id="bad-test", name="bash"),
+                call(0, json.dumps({"command": "mkdir empty"}), call_id="bad-test", name="bash"),
                 finish="tool_calls",
             )
         ),
@@ -191,13 +191,160 @@ async def test_failed_command_and_unrepresentable_changes_have_distinct_states(t
                 context_window=4096,
                 max_tokens=128,
                 http_client=client,
+                verification_command="exit 7",
             )
         )
         result = await task.result()
     assert result.reason == "completed"
     assert result.verification == "failed"
-    assert result.commands[0]["exit_code"] == 7
+    assert result.commands[-1]["exit_code"] == 7
+    assert await asyncio.to_thread(Path(result.commands[-1]["log"]).is_file)
     assert result.workspace and (result.workspace / "empty").is_dir()
     assert result.patch is None
     assert result.patch_error and "empty directory" in result.patch_error
     assert result.report and result.report.is_file()
+
+
+async def test_permission_changes_that_git_cannot_represent_are_reported(tmp_path: Path) -> None:
+    import json
+    import os
+
+    import httpx
+    import pytest
+
+    from tests.test_sdk import chunk, sse
+    from tests.test_sdk_tools import call, tool_chunk
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "private.txt").write_text("private\n")
+    (source / "private.txt").chmod(0o600)
+    replies = [
+        sse(
+            tool_chunk(
+                call(0, json.dumps({"command": "chmod 644 private.txt"}), call_id="mode", name="bash"),
+                finish="tool_calls",
+            )
+        ),
+        sse(chunk("done", finish="stop")),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=replies.pop(0)))
+    ) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="Change mode",
+                api_key="mode-secret-unique",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=4096,
+                max_tokens=128,
+                http_client=client,
+            )
+        )
+        result = await task.result()
+    assert result.reason == "completed"
+    assert result.patch is None
+    assert result.patch_error and "permissions" in result.patch_error
+
+
+async def test_credential_in_model_tool_input_is_blocked_and_redacted(tmp_path: Path) -> None:
+    import json
+    import os
+
+    import httpx
+    import pytest
+
+    from tests.test_sdk import chunk, sse
+    from tests.test_sdk_tools import call, tool_chunk
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    secret = 'key-with-"quote-and-\\slash'
+    source = tmp_path / "source"
+    source.mkdir()
+    replies = [
+        sse(
+            tool_chunk(
+                call(0, json.dumps({"path": "leak.txt", "content": secret}), call_id="leak", name="write"),
+                finish="tool_calls",
+            )
+        ),
+        sse(chunk("done", finish="stop")),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=replies.pop(0)))
+    ) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="Perform task",
+                api_key=secret,
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=4096,
+                max_tokens=128,
+                http_client=client,
+            )
+        )
+        result = await task.result()
+    assert result.workspace and not (result.workspace / "leak.txt").exists()
+    assert result.session and secret not in json.dumps(json.loads(result.session.read_text()), ensure_ascii=False)
+    assert result.report and secret not in json.dumps(json.loads(result.report.read_text()), ensure_ascii=False)
+
+
+async def test_export_failure_preserves_execution_and_reports_missing_patch(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import shutil
+
+    import httpx
+    import pytest
+
+    from tests.test_sdk import chunk, sse
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    docker = shutil.which("docker")
+    assert docker
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    wrapper = binary_dir / "docker"
+    wrapper.write_text(
+        f'#!/bin/sh\nif [ "$1" = exec ] && [ "$3" = tar ] && [ "$4" = -cf ]; then echo forced-export-failure >&2; exit 1; fi\nexec "{docker}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
+    source = tmp_path / "source"
+    source.mkdir()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=sse(chunk("done", finish="stop"))))
+    ) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="Run task",
+                api_key="export-secret-unique",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=4096,
+                max_tokens=128,
+                http_client=client,
+            )
+        )
+        result = await task.result()
+    assert result.reason == "completed"
+    assert result.workspace is None and result.patch is None
+    assert result.patch_error and "forced-export-failure" in result.patch_error
+    assert result.report and result.session

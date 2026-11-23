@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import selectors
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -26,8 +27,31 @@ def create_patch(baseline: Path, workspace: Path, destination: Path, limit: int)
                     item = Path(directory) / name
                     if not (item.is_symlink() or item.is_dir() or item.is_file()):
                         raise ValueError(f"patch cannot represent special file: {item.relative_to(tree)}")
+                    if item.is_file() and not item.is_symlink() and item.stat().st_nlink > 1:
+                        raise ValueError(f"patch cannot represent hard links: {item.relative_to(tree)}")
                 if not dirs and not files and Path(directory) != tree:
                     raise ValueError(f"patch cannot represent empty directory: {Path(directory).relative_to(tree)}")
+        for directory, dirs, files in os.walk(workspace, followlinks=False):
+            for name in dirs + files:
+                current = Path(directory) / name
+                if current.is_symlink():
+                    continue
+                previous = original / current.relative_to(workspace)
+                new_mode = stat.S_IMODE(current.stat().st_mode)
+                if previous.exists() and not previous.is_symlink() and previous.is_dir() == current.is_dir():
+                    old_mode = stat.S_IMODE(previous.stat().st_mode)
+                    if current.is_dir() and old_mode != new_mode:
+                        raise ValueError(
+                            f"patch cannot represent directory permissions: {current.relative_to(workspace)}"
+                        )
+                    if (
+                        current.is_file()
+                        and old_mode != new_mode
+                        and (old_mode & ~0o111 != new_mode & ~0o111 or new_mode not in (0o644, 0o755))
+                    ):
+                        raise ValueError(f"patch cannot represent file permissions: {current.relative_to(workspace)}")
+                elif new_mode not in ((0o755,) if current.is_dir() else (0o644, 0o755)):
+                    raise ValueError(f"patch cannot represent file permissions: {current.relative_to(workspace)}")
         gitdir = root / "git"
         environment = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
