@@ -132,6 +132,7 @@ async def test_cancel_preserves_an_explicitly_incomplete_patch(tmp_path: Path) -
                 storage_dir=tmp_path / "out",
                 image=image,
                 goal="Write and wait",
+                verification_command="echo partial > partial.txt; sleep 60",
                 api_key="cancel-secret-unique",
                 base_url="https://example.invalid/v1",
                 model_id="test",
@@ -146,6 +147,7 @@ async def test_cancel_preserves_an_explicitly_incomplete_patch(tmp_path: Path) -
         await task.cancel()
         result = await asyncio.wait_for(task.result(), 20)
     assert result.reason == "cancelled", result.error
+    assert result.verification == "incomplete"
     assert result.patch is not None, result.patch_error
     assert not result.patch_complete
     assert result.patch_error and "running" in result.patch_error

@@ -248,7 +248,8 @@ class RepositoryTask:
                     match = re.search(r"Exit code: (\d+)", str(result.get("content", "")))
                     exit_code = int(match.group(1)) if match else None
                 self._commands[call_id].update(
-                    status="failed" if event.get("isError") else "passed", exit_code=exit_code
+                    status="incomplete" if self._cancelled else ("failed" if event.get("isError") else "passed"),
+                    exit_code=exit_code,
                 )
                 try:
                     if self._trace_path is None:
@@ -586,11 +587,8 @@ class RepositoryTask:
         verification: Literal["passed", "failed", "not_run", "incomplete"] = "not_run"
         verification_commands = [command for command in commands if command.get("verification")]
         if verification_commands:
-            verification = (
-                "failed" if any(command["status"] == "failed" for command in verification_commands) else "passed"
-            )
-            if any(command["status"] in {"running", "incomplete"} for command in verification_commands):
-                verification = "incomplete"
+            latest_status = verification_commands[-1]["status"]
+            verification = "incomplete" if latest_status in {"running", "incomplete"} else latest_status
         if error:
             error = error.replace(cfg.api_key, "[redacted]")
         result = TaskResult(
