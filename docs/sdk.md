@@ -626,3 +626,67 @@ loading, Unicode truncation, process cancellation, and isolated wheel import.
 ## License
 
 MIT. The upstream project is also MIT-licensed; see [LICENSE](../LICENSE).
+
+## Isolated repository tasks
+
+`aster_harness.start_task` starts an explicit Linux/Docker task; the existing SDK
+continues to use its local execution environment. The daemon must be local and
+accessible, with cgroup v2 resource controls available. Select a prebuilt image
+by its full `sha256:` image ID. The image must contain Python, `/bin/sh`, and
+`tar`; dependencies must already be installed. Runtime networking is disabled.
+The container's seccomp policy must permit a process to trace its own children
+and the host kernel must support `PTRACE_GET_SYSCALL_INFO`; commands fail closed
+when this monitor is unavailable. Monitoring system calls adds execution
+overhead and means that a command cannot independently trace the same process.
+An `ENOSPC` or `EDQUOT` in any task filesystem is treated as a task storage
+failure. A traced `SIGBUS` is also treated conservatively as a possible storage
+failure, even though signals caused by other faults can produce a false alarm.
+
+```python
+from pathlib import Path
+from aster_harness import TaskConfig, start_task
+
+config = TaskConfig(
+    repository=Path('/path/to/source'),
+    storage_dir=Path('/path/to/task-results'),
+    image='sha256:' + '...',  # full 64-digit local image ID
+    goal='Fix the failing test',
+    api_key='your-model-api-key',
+    base_url='https://model.example/v1',
+    model_id='model-name',
+    context_window=8192,
+    max_tokens=1024,
+)
+task = await start_task(config)
+unsubscribe = task.subscribe(lambda event: print(event['type'], event['task_id']))
+result = await task.result()
+unsubscribe()
+print(result.reason, result.workspace, result.trace, result.error)
+# During a run, await task.cancel() to stop it.
+```
+
+The source is copied, excluding its root `.git`; storage must be outside the
+source. A literal occurrence of the configured API key in that copy is rejected.
+Use a separate task storage directory and remove retained exports when no longer
+needed. A task returns `completed`, `failed`, `cancelled`, or `cleanup_error`.
+An unavailable export is represented by `workspace=None`; cancellation or a
+failure can make the export unavailable. `completed` means the model run ended
+normally, not that independent acceptance passed.
+
+Defaults are two CPUs, 2 GiB memory, 128 processes, a 64 MiB workspace tmpfs,
+a 64 MiB reserved snapshot tmpfs, 2 MiB per-command transfer/output limit and a
+60-second command limit. These can be configured on `TaskConfig`. The temporary
+filesystem is also charged against container memory. Snapshot delegation and
+snapshot lifecycle are not part of this interface. Exports are limited by the
+workspace limit plus bounded tar metadata overhead. The container root is
+read-only, networking is disabled and no host repository or Docker socket is
+mounted. Required cgroup settings are checked inside the container. Docker or
+constraint failures do not fall back to host execution.
+
+Events have task, agent, parent-agent, run and (where applicable) tool-call IDs.
+The local JSONL trace at `result.trace` records these identities and the end
+reason without model content. It has a configurable 2 MiB limit;
+`result.trace_complete` is false if recording fails or reaches that limit.
+Subscribe immediately after starting. Model requests run on the host and are
+never configured with the container's environment. The task's file tools confine
+paths to `/workspace`; shell commands run inside the same container boundary.

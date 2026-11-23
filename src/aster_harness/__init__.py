@@ -26,6 +26,7 @@ from .harness import *
 from .harness import __all__ as _harness_all
 from .models import Models
 from .proxy import ProxyAssistantMessageEvent, ProxyMessageEventStream, ProxyStreamOptions, stream_proxy, streamProxy
+from .repository_task import RepositoryTask, TaskConfig, TaskResult, start_task
 from .schema import validate_tool_arguments, validateToolArguments
 from .sdk import create_harness, create_session, open_session
 from .types import (
@@ -84,8 +85,11 @@ __all__ = [
     "ProxyMessageEventStream",
     "ProxyStreamOptions",
     "QueueMode",
+    "RepositoryTask",
     "ShouldStopAfterTurnContext",
     "StreamFn",
+    "TaskConfig",
+    "TaskResult",
     "ThinkingLevel",
     "ToolExecutionMode",
     "agentLoop",
@@ -102,6 +106,7 @@ __all__ = [
     "runAgentLoopContinue",
     "run_agent_loop",
     "run_agent_loop_continue",
+    "start_task",
     "streamProxy",
     "streamSimple",
     "stream_proxy",
