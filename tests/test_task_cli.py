@@ -137,3 +137,93 @@ def test_cli_executes_and_saves_report(tmp_path):
     assert Path(report["report"]).is_file()
     assert "secret-cli-sentinel" not in completed.stdout
     assert (source / "note.txt").read_text() == "before\n"
+
+
+def test_cli_interrupt_waits_for_cleanup_and_returns_cancelled(tmp_path):
+    import json
+    import signal
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import pytest
+
+    from tests.test_sdk import chunk, sse
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = sse(chunk("done", finish="stop"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    source = tmp_path / "source"
+    source.mkdir()
+    cli = (
+        [os.environ["ASTER_TEST_CLI"]]
+        if "ASTER_TEST_CLI" in os.environ
+        else [sys.executable, "-m", "aster_harness.task_cli"]
+    )
+    process = subprocess.Popen(
+        [
+            *cli,
+            "--repository",
+            str(source),
+            "--output",
+            str(tmp_path / "out"),
+            "--image",
+            image,
+            "--goal",
+            "verify",
+            "--base-url",
+            f"http://127.0.0.1:{server.server_port}/v1",
+            "--model",
+            "test",
+            "--context-window",
+            "4096",
+            "--max-tokens",
+            "128",
+            "--verify",
+            "echo partial > note; sleep 60",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "ASTER_API_KEY": "cli-cancel-secret"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stderr is not None
+        while line := process.stderr.readline():
+            if "tool_execution_start" in line:
+                break
+        else:
+            raise AssertionError("verification did not start")
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=20)
+        assert process.returncode == 130, stderr + stdout
+        result = json.loads(stdout)
+        assert result["reason"] == "cancelled"
+        assert result["verification"] == "incomplete"
+        assert result["patch_complete"] is False
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        server.shutdown()
+        thread.join()
+        server.server_close()

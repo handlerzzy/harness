@@ -236,6 +236,8 @@ class RepositoryTask:
                     "command": command.replace(self.config.api_key, "[redacted]"),
                     "status": "running",
                 }
+                if self.config.verification_command and command == self.config.verification_command:
+                    self._commands[call_id]["verification"] = True
             elif event.get("type") == "tool_execution_end" and call_id in self._commands:
                 result = event.get("result", {})
                 details = result.get("details", {}) if isinstance(result, dict) else {}
@@ -501,6 +503,11 @@ class RepositoryTask:
                     )
                     if self._cancelled:
                         reason = "cancelled"
+                        self._commands[verify_id]["status"] = "incomplete"
+                    elif env.fatal_error:
+                        reason = "failed"
+                        error = env.fatal_error.replace(cfg.api_key, "[redacted]")
+                        self._commands[verify_id].update(status="failed", error=error)
         except Exception as exc:
             reason = "cancelled" if self._cancelled else "failed"
             error = str(exc).replace(cfg.api_key, "[redacted]")
@@ -582,7 +589,7 @@ class RepositoryTask:
             verification = (
                 "failed" if any(command["status"] == "failed" for command in verification_commands) else "passed"
             )
-            if any(command["status"] == "running" for command in verification_commands):
+            if any(command["status"] in {"running", "incomplete"} for command in verification_commands):
                 verification = "incomplete"
         if error:
             error = error.replace(cfg.api_key, "[redacted]")

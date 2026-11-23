@@ -119,7 +119,8 @@ def create_patch(baseline: Path, workspace: Path, destination: Path, limit: int)
                     if process.wait(timeout=max(0.001, deadline - time.monotonic())):
                         raise ValueError("patch generation failed")
                 except BaseException:
-                    process.kill()
+                    if process.poll() is None:
+                        process.kill()
                     process.wait()
                     raise
                 return bytes(chunks)

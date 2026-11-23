@@ -348,3 +348,93 @@ async def test_export_failure_preserves_execution_and_reports_missing_patch(tmp_
     assert result.workspace is None and result.patch is None
     assert result.patch_error and "forced-export-failure" in result.patch_error
     assert result.report and result.session
+
+
+async def test_verification_resource_exhaustion_cannot_be_reported_as_success(tmp_path: Path) -> None:
+    import os
+    import shlex
+
+    import httpx
+    import pytest
+
+    from tests.test_sdk import chunk, sse
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    script = "open('large','wb').write(b'x'*(3*1024*1024))"
+    command = f"python -c {shlex.quote(script)} 2>/dev/null; rm -f large; true"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=sse(chunk("done", finish="stop"))))
+    ) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="Run verification",
+                api_key="quota-secret-unique",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=4096,
+                max_tokens=128,
+                http_client=client,
+                workspace_bytes=1024**2,
+                verification_command=command,
+            )
+        )
+        result = await task.result()
+    assert result.reason == "failed"
+    assert result.verification == "failed"
+    assert result.error and "storage" in result.error
+
+
+async def test_cancelling_verification_reports_incomplete(tmp_path: Path) -> None:
+    import os
+
+    import httpx
+    import pytest
+
+    from tests.test_sdk import chunk, sse
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    started = asyncio.Event()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=sse(chunk("done", finish="stop"))))
+    ) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="Run verification",
+                api_key="verify-cancel-secret",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=4096,
+                max_tokens=128,
+                http_client=client,
+                verification_command="sleep 60",
+            )
+        )
+        task.subscribe(
+            lambda event: (
+                started.set()
+                if event.get("type") == "tool_execution_start"
+                and str(event.get("toolCallId", "")).startswith("verification-")
+                else None
+            )
+        )
+        await asyncio.wait_for(started.wait(), 10)
+        await asyncio.sleep(0.5)
+        await task.cancel()
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "cancelled"
+    assert result.verification == "incomplete"
+    assert result.commands[-1]["status"] == "incomplete"
