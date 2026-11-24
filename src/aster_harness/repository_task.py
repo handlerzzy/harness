@@ -220,8 +220,12 @@ class RepositoryTask:
         self._listeners: list[Callable[[dict[str, Any]], object]] = []
         self._harness: AgentHarness | None = None
         self._cancelled = False
+        self._execution_done = False
         self._stop_reason: str | None = None
         self._stop_task: asyncio.Task[Any] | None = None
+        self._stop_error: str | None = None
+        self._env: DockerTaskEnv | None = None
+        self._prompt_task: asyncio.Task[Any] | None = None
         self._budget = TaskBudget(
             config.max_model_attempts,
             config.token_budget,
@@ -335,8 +339,26 @@ class RepositoryTask:
         self._cancelled = True
         self._verification_abort.abort()
         self._emit({"type": "task_stop_requested", "reason": reason, "budget": self._budget.snapshot()})
-        if self._harness:
-            self._stop_task = asyncio.create_task(self._harness.abort())
+        if self._harness and not self._execution_done:
+            self._stop_task = asyncio.create_task(self._stop_active())
+
+    async def _stop_active(self) -> None:
+        assert self._harness is not None
+        abort_task = asyncio.create_task(self._harness.abort())
+        try:
+            await asyncio.wait_for(asyncio.shield(abort_task), timeout=5)
+        except Exception as exc:
+            self._stop_error = f"stop could not be confirmed: {exc}"
+            if self._env is not None:
+                try:
+                    await self._env.stop()
+                except Exception as stop_exc:
+                    self._stop_error += f"; forced termination: {stop_exc}"
+            abort_task.cancel()
+            if not self._execution_done:
+                if self._prompt_task is not None:
+                    self._prompt_task.cancel()
+                self._runner.cancel()
 
     async def cancel(self) -> None:
         self._request_stop("cancelled")
@@ -364,6 +386,7 @@ class RepositoryTask:
             command_timeout=cfg.command_timeout,
             workspace_limit=cfg.workspace_bytes,
         )
+        self._env = env
         create_attempted = False
         create_confirmed = False
         reason: Literal["completed", "cancelled", "failed", "cleanup_error", "deadline", "budget_exhausted"] = "failed"
@@ -514,7 +537,8 @@ class RepositoryTask:
                     ),
                 )
                 harness.subscribe(self._emit)
-                reply = await harness.prompt(cfg.goal)
+                self._prompt_task = asyncio.create_task(harness.prompt(cfg.goal))
+                reply = await asyncio.shield(self._prompt_task)
                 if self._trace_error:
                     raise DockerError(self._trace_error)
                 if env.fatal_error and not self._cancelled:
@@ -567,17 +591,17 @@ class RepositoryTask:
                         reason = "failed"
                         error = env.fatal_error.replace(cfg.api_key, "[redacted]")
                         self._commands[verify_id].update(status="failed", error=error)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             reason = cast(Any, self._stop_reason or "cancelled") if self._cancelled else "failed"
             error = str(exc).replace(cfg.api_key, "[redacted]")
         finally:
-            self._deadline.cancel()
+            self._execution_done = True
             self._emit({"type": "task_execution_end", "reason": reason, "budget": self._budget.snapshot()})
             if self._stop_task is not None:
-                try:
-                    await self._stop_task
-                except Exception as exc:
-                    error = f"{error}; stop: {exc}" if error else f"stop: {exc}"
+                await asyncio.shield(self._stop_task)
+            if self._stop_error is not None:
+                error = f"{error}; {self._stop_error}" if error else self._stop_error
+                reason = "cleanup_error"
             if session_storage is not None:
                 try:
                     records = await session_storage.get_entries()
@@ -643,6 +667,9 @@ class RepositoryTask:
                 except Exception as exc:
                     reason = "cleanup_error"
                     error = f"{error}; cleanup: {exc}" if error else f"cleanup: {exc}"
+            self._deadline.cancel()
+            if self._stop_reason and reason == "completed":
+                reason = cast(Any, self._stop_reason)
             self._emit(
                 {
                     "type": "resources_released" if reason != "cleanup_error" else "resources_release_unconfirmed",

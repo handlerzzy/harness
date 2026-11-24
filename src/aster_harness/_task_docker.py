@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import posixpath
+import sys
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -139,17 +140,39 @@ async def run_docker(
     on_stop: Callable[[], Any] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run the Docker CLI with bounded output and a deadline."""
+    if signal is not None and signal.aborted:
+        raise DockerError("aborted")
     docker_env = dict(os.environ)
     docker_env.pop("DOCKER_CONTEXT", None)
     docker_env["DOCKER_HOST"] = "unix:///var/run/docker.sock"
-    process = await asyncio.create_subprocess_exec(
-        "docker",
-        *args,
-        stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=docker_env,
-    )
+    # Gate Docker dispatch until the subprocess is created and the signal can
+    # be checked again. The helper cannot run Docker while the gate is closed.
+    gate_read, gate_write = os.pipe()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import os,sys; fd=int(sys.argv[1]); go=os.read(fd,1); os.close(fd); "
+            "os.execvpe(sys.argv[2],sys.argv[2:],os.environ) if go == b'1' else None",
+            str(gate_read),
+            "docker",
+            *args,
+            stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=docker_env,
+            pass_fds=(gate_read,),
+        )
+    except BaseException:
+        os.close(gate_write)
+        raise
+    finally:
+        os.close(gate_read)
+    try:
+        if signal is None or not signal.aborted:
+            os.write(gate_write, b"1")
+    finally:
+        os.close(gate_write)
     size = 0
     overflow = False
     cancelled = False
