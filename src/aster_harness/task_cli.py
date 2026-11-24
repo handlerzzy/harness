@@ -29,6 +29,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--output-bytes", type=int, default=2 * 1024**2)
     p.add_argument("--workspace-bytes", type=int, default=64 * 1024**2)
     p.add_argument("--command-timeout", type=float, default=60)
+    p.add_argument("--task-timeout", type=float, default=1800)
+    p.add_argument("--max-model-attempts", type=int, default=40)
+    p.add_argument("--token-budget", type=int, default=200_000)
     return p
 
 
@@ -52,6 +55,9 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             workspace_bytes=args.workspace_bytes,
             command_timeout=args.command_timeout,
             verification_command=args.verify,
+            task_timeout=args.task_timeout,
+            max_model_attempts=args.max_model_attempts,
+            token_budget=args.token_budget,
         )
     )
 

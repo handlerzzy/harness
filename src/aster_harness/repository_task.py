@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ._task_budget import TaskBudget
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
 from ._task_patch import create_patch
 from .abort import AbortController
@@ -86,12 +87,15 @@ class TaskConfig:
     trace_bytes: int = 2 * 1024**2
     command_timeout: float = 60
     verification_command: str | None = None
+    task_timeout: float = 1800
+    max_model_attempts: int = 40
+    token_budget: int = 200_000
 
 
 @dataclass(frozen=True)
 class TaskResult:
     task_id: str
-    reason: Literal["completed", "cancelled", "failed", "cleanup_error"]
+    reason: Literal["completed", "cancelled", "failed", "cleanup_error", "deadline", "budget_exhausted"]
     workspace: Path | None
     error: str | None = None
     trace: Path | None = None
@@ -110,6 +114,9 @@ class TaskResult:
     change_summary: str | None = None
     logs: tuple[Path, ...] = ()
     logs_error: str | None = None
+    budget: dict[str, int] = field(default_factory=dict)
+    stop_reason: str | None = None
+    resources_released: bool | None = None
 
 
 class _LimitedBuffer(io.BytesIO):
@@ -183,6 +190,8 @@ def _validate(config: TaskConfig) -> tuple[Path, Path]:
             config.trace_bytes,
             config.context_window,
             config.max_tokens,
+            config.max_model_attempts,
+            config.token_budget,
         )
     ):
         raise ValueError("resource limits must be positive integers")
@@ -191,6 +200,8 @@ def _validate(config: TaskConfig) -> tuple[Path, Path]:
         or config.cpus <= 0
         or not math.isfinite(config.command_timeout)
         or config.command_timeout <= 0
+        or not math.isfinite(config.task_timeout)
+        or config.task_timeout <= 0
     ):
         raise ValueError("CPU and command timeout must be positive finite numbers")
     return source, storage
@@ -209,6 +220,16 @@ class RepositoryTask:
         self._listeners: list[Callable[[dict[str, Any]], object]] = []
         self._harness: AgentHarness | None = None
         self._cancelled = False
+        self._stop_reason: str | None = None
+        self._stop_task: asyncio.Task[Any] | None = None
+        self._budget = TaskBudget(
+            config.max_model_attempts,
+            config.token_budget,
+            config.context_window,
+            lambda: self._request_stop("budget_exhausted"),
+            lambda: self._emit({"type": "budget_update", "budget": self._budget.snapshot()}),
+        )
+        self._deadline = asyncio.get_running_loop().call_later(config.task_timeout, self._request_stop, "deadline")
         self._verification_abort = AbortController()
         self._trace_path: Path | None = None
         self._trace_size = 0
@@ -286,6 +307,7 @@ class RepositoryTask:
                     "toolName",
                     "reason",
                     "isError",
+                    "budget",
                 )
             }
             data = (json.dumps(_redact(record, self.config.api_key), ensure_ascii=True) + "\n").encode()
@@ -305,14 +327,28 @@ class RepositoryTask:
                 # Observation must not prevent resource cleanup.
                 continue
 
-    async def cancel(self) -> None:
+    def _request_stop(self, reason: str) -> None:
+        if self._stop_reason is not None or self._runner.done():
+            return
+        self._stop_reason = reason
+        self._budget.stopped = True
         self._cancelled = True
         self._verification_abort.abort()
+        self._emit({"type": "task_stop_requested", "reason": reason, "budget": self._budget.snapshot()})
         if self._harness:
-            await self._harness.abort()
+            self._stop_task = asyncio.create_task(self._harness.abort())
+
+    async def cancel(self) -> None:
+        self._request_stop("cancelled")
+        if self._stop_task is not None:
+            await self._stop_task
 
     async def result(self) -> TaskResult:
         return await asyncio.shield(self._runner)
+
+    def _check_stopped(self) -> None:
+        if self._stop_reason is not None:
+            raise DockerError("task stopped: " + self._stop_reason)
 
     async def _checked(self, args: list[str], **options: Any) -> bytes:
         status, output, error = await run_docker(args, **options)
@@ -330,7 +366,7 @@ class RepositoryTask:
         )
         create_attempted = False
         create_confirmed = False
-        reason: Literal["completed", "cancelled", "failed", "cleanup_error"] = "failed"
+        reason: Literal["completed", "cancelled", "failed", "cleanup_error", "deadline", "budget_exhausted"] = "failed"
         error: str | None = None
         exported: Path | None = None
         baseline: Path | None = None
@@ -354,12 +390,19 @@ class RepositoryTask:
             trace_path.touch(exist_ok=False)
             self._trace_path = trace_path
             self._emit({"type": "task_start"})
+            if self._stop_reason:
+                self._emit(
+                    {"type": "task_stop_requested", "reason": self._stop_reason, "budget": self._budget.snapshot()}
+                )
+            self._check_stopped()
             if self._trace_error:
                 raise DockerError(self._trace_error)
             image_volumes = await self._checked(
                 ["image", "inspect", "--format", "{{json .Config.Volumes}}", cfg.image],
                 limit=1024 * 1024,
+                signal=self._verification_abort.signal,
             )
+            self._check_stopped()
             if json.loads(image_volumes):
                 raise DockerError("image declares volumes, which are not permitted for task containers")
             create_attempted = True
@@ -400,19 +443,31 @@ class RepositoryTask:
                     cfg.image,
                     "-c",
                     "import time; time.sleep(2147483647)",
-                ]
+                ],
+                signal=self._verification_abort.signal,
             )
             create_confirmed = True
             if create_status:
                 raise DockerError(create_error.decode(errors="replace").strip() or "docker create failed")
-            await self._checked(["start", self.container])
+            self._check_stopped()
+            await self._checked(["start", self.container], signal=self._verification_abort.signal)
+            self._check_stopped()
             # Verify cgroup values from inside the container; unsupported controls fail closed.
             check = (
                 'import pathlib,sys; p=pathlib.Path("/sys/fs/cgroup"); '
                 'print((p/"cpu.max").read_text().strip()); print((p/"memory.max").read_text().strip()); '
                 'print((p/"pids.max").read_text().strip())'
             )
-            values = (await self._checked(["exec", self.container, "python", "-c", check])).decode().splitlines()
+            values = (
+                (
+                    await self._checked(
+                        ["exec", self.container, "python", "-c", check], signal=self._verification_abort.signal
+                    )
+                )
+                .decode()
+                .splitlines()
+            )
+            self._check_stopped()
             quota, period = values[0].split()
             if (
                 quota == "max"
@@ -425,17 +480,18 @@ class RepositoryTask:
                 ["exec", "-i", self.container, "tar", "--no-same-owner", "-xf", "-", "-C", "/workspace"],
                 data=self.archive,
                 timeout_seconds=cfg.command_timeout,
+                signal=self._verification_abort.signal,
             )
             workspace_ready = True
             if self._cancelled:
-                reason = "cancelled"
+                reason = cast(Any, self._stop_reason or "cancelled")
             else:
                 session_storage = _BoundedSessionStorage(cfg.trace_bytes)
                 harness = AgentHarness(
                     {
                         "env": env,
                         "session": Session(session_storage),
-                        "models": Models(api_key=cfg.api_key, http_client=cfg.http_client),
+                        "models": Models(api_key=cfg.api_key, http_client=cfg.http_client, task_budget=self._budget),
                         "model": {
                             "id": cfg.model_id,
                             "api": "openai-completions",
@@ -464,7 +520,9 @@ class RepositoryTask:
                 if env.fatal_error and not self._cancelled:
                     raise DockerError(env.fatal_error)
                 reason = (
-                    "cancelled" if self._cancelled else ("completed" if reply.get("stopReason") == "stop" else "failed")
+                    cast(Any, self._stop_reason or "cancelled")
+                    if self._cancelled
+                    else ("completed" if reply.get("stopReason") == "stop" else "failed")
                 )
                 if reason == "failed":
                     error = str(reply.get("errorMessage") or reply.get("stopReason"))
@@ -503,16 +561,23 @@ class RepositoryTask:
                         }
                     )
                     if self._cancelled:
-                        reason = "cancelled"
+                        reason = cast(Any, self._stop_reason or "cancelled")
                         self._commands[verify_id]["status"] = "incomplete"
                     elif env.fatal_error:
                         reason = "failed"
                         error = env.fatal_error.replace(cfg.api_key, "[redacted]")
                         self._commands[verify_id].update(status="failed", error=error)
         except Exception as exc:
-            reason = "cancelled" if self._cancelled else "failed"
+            reason = cast(Any, self._stop_reason or "cancelled") if self._cancelled else "failed"
             error = str(exc).replace(cfg.api_key, "[redacted]")
         finally:
+            self._deadline.cancel()
+            self._emit({"type": "task_execution_end", "reason": reason, "budget": self._budget.snapshot()})
+            if self._stop_task is not None:
+                try:
+                    await self._stop_task
+                except Exception as exc:
+                    error = f"{error}; stop: {exc}" if error else f"stop: {exc}"
             if session_storage is not None:
                 try:
                     records = await session_storage.get_entries()
@@ -578,7 +643,13 @@ class RepositoryTask:
                 except Exception as exc:
                     reason = "cleanup_error"
                     error = f"{error}; cleanup: {exc}" if error else f"cleanup: {exc}"
-            self._emit({"type": "task_end", "reason": reason, "error": error})
+            self._emit(
+                {
+                    "type": "resources_released" if reason != "cleanup_error" else "resources_release_unconfirmed",
+                    "reason": reason,
+                }
+            )
+            self._emit({"type": "task_end", "reason": reason, "error": error, "budget": self._budget.snapshot()})
             if self._trace_error:
                 if reason != "cleanup_error":
                     reason = "failed"
@@ -610,6 +681,9 @@ class RepositoryTask:
             change_summary=change_summary,
             logs=tuple(logs),
             logs_error=logs_error,
+            budget=self._budget.snapshot(),
+            stop_reason=self._stop_reason,
+            resources_released=reason != "cleanup_error",
         )
         try:
             report_path = self.storage / self.task_id / "report.json"

@@ -20,10 +20,11 @@ class Models:
         http_client: httpx.AsyncClient | None = None,
         temperature: float | None = None,
         timeout_ms: float = 60_000,
+        task_budget: Any = None,
     ) -> None:
         self._api_key = api_key
         self._http_client = http_client
-        self._defaults = {"temperature": temperature, "timeoutMs": timeout_ms}
+        self._defaults = {"temperature": temperature, "timeoutMs": timeout_ms, "taskBudget": task_budget}
 
     def stream_simple(
         self,

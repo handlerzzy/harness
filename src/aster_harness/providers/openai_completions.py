@@ -307,9 +307,17 @@ def stream_chat_completions(
             raise ValueError("timeoutMs must be finite and positive")
         delay = min(100, delay_cap)
         for attempt in range(retries + 1):
+            if signal := options.get("signal"):
+                signal.throw_if_aborted()
+            reservation = None
+            budget = options.get("taskBudget")
+            attempt_payload = copy.deepcopy(payload)
+            if budget is not None:
+                reservation = budget.reserve(attempt_payload)
+            message.pop("usage", None)
             try:
                 async with asyncio.timeout(timeout / 1000):
-                    await request(client, payload)
+                    await request(client, attempt_payload)
                 return
             except (httpx.HTTPStatusError, httpx.TransportError, TimeoutError) as error:
                 transient = (
@@ -325,6 +333,9 @@ def stream_chat_completions(
                 # tool execution can be replayed across this boundary.
                 await asyncio.sleep(delay / 1000)
                 delay = min(delay * 2, delay_cap)
+            finally:
+                if reservation is not None and budget is not None:
+                    budget.settle(reservation, message.get("usage"))
 
     async def run() -> object:
         signal = options.get("signal")
