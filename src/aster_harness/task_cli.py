@@ -32,11 +32,54 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--task-timeout", type=float, default=1800)
     p.add_argument("--max-model-attempts", type=int, default=40)
     p.add_argument("--token-budget", type=int, default=200_000)
+    p.add_argument("--policy", choices=("autonomous", "interactive"), default="autonomous")
+    p.add_argument("--approve-tool", action="append", choices=("read", "write", "edit", "bash"), default=[])
     return p
 
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, indent=2, default=str)
+
+
+async def _approval(request: dict[str, Any]) -> bool | None:
+    request_id = request["request_id"]
+    print(f"Approval required: approve {request_id}\n" + _json(request), file=sys.stderr, flush=True)
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[str] = loop.create_future()
+
+    data = bytearray()
+    fd = sys.stdin.fileno()
+    original_blocking = os.get_blocking(fd)
+
+    def readable() -> None:
+        try:
+            char = os.read(fd, 1)
+            if not char or char == b"\n":
+                if not result.done():
+                    result.set_result(data.decode(errors="replace"))
+            elif len(data) < 1024:
+                data.extend(char)
+            elif not result.done():
+                result.set_result("")
+        except BlockingIOError:
+            pass
+        except OSError:
+            if not result.done():
+                result.set_result("")
+
+    try:
+        os.set_blocking(fd, False)
+        loop.add_reader(fd, readable)
+        reply = await result
+        return reply.strip() == f"approve {request_id}"
+    except (OSError, ValueError, PermissionError, NotImplementedError):
+        return None
+    finally:
+        try:
+            loop.remove_reader(fd)
+            os.set_blocking(fd, original_blocking)
+        except (OSError, ValueError, PermissionError, NotImplementedError):
+            pass
 
 
 async def run(args: argparse.Namespace, api_key: str) -> int:
@@ -58,11 +101,16 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             task_timeout=args.task_timeout,
             max_model_attempts=args.max_model_attempts,
             token_budget=args.token_budget,
+            policy=args.policy,
+            approval_tools=tuple(dict.fromkeys(["bash", *args.approve_tool])),
+            approval_handler=_approval if args.policy == "interactive" else None,
         )
     )
 
     def progress(event: dict[str, Any]) -> None:
         kind = event.get("type")
+        if kind == "approval_waiting":
+            print("waiting for approval", file=sys.stderr, flush=True)
         if kind == "message_start" and event.get("message", {}).get("role") == "assistant":
             print("model response", file=sys.stderr, flush=True)
         if kind in {"task_start", "task_end", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end"}:

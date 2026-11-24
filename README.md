@@ -84,6 +84,10 @@ aster-task --repository /path/to/repo --output /path/to/task-results \
 
 任务默认限时 1800 秒、最多派发 40 次模型 HTTP 请求、总预算 200000 个估算 token，可分别用 `--task-timeout`、`--max-model-attempts` 和 `--token-budget` 配置。普通请求、重试和压缩共享预算；每次派发前预留输入与输出额度，并以实际用量结算。任务输入预算按请求 JSON 的 UTF-8 字节数估算，上下文使用每四字节约一个 token 的估算；缺失的用量部分保留对应预留作为估算消耗，并计入未知用量次数。报告和轨迹区分已知用量、估算消耗、停止原因及资源释放状态；这些数字不是供应商账单或费用硬上限。
 
+默认 `autonomous` 策略允许主 Agent 在上述固定容器限制内执行工具。加上 `--policy interactive` 后，Shell 和 `--verify` 命令每次执行前都需要输入提示中的 `approve <请求 ID>`；可重复使用 `--approve-tool write` 等选项让其他工具也需要审批。每次请求和决定写入任务目录的 `approvals.jsonl`，审批默认五分钟内有效，任务取消或截止时间会终止等待。无回答、拒绝、审批渠道或记录失败均不执行对应操作。
+
+Python 应用可向 `TaskConfig` 传入 `policy="interactive"` 和异步 `approval_handler`；处理函数接收包含任务、运行、工具调用 ID 与实际参数的字典，只能返回 `True` 批准该次调用。工具审批不改变容器隔离和资源限制。
+
 报告分别记录 Agent 终止原因、普通 Shell 命令结果和产物可用性；`--verify` 指定任务副本中的普通验证命令，其通过不代表独立验收通过。CLI 在任务完成、补丁非空且完整、Session 完整、验证命令及所有其他命令成功时返回 0；取消返回 130，其余情况返回非零值。产物保留在本地，可能包含仓库内容和任务输出，应按本地数据管理。
 
 ## Python SDK

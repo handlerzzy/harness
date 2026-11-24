@@ -4,6 +4,28 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from queue import Queue
+from threading import Thread
+
+import pytest
+
+
+def _read_until(stream, expected):
+    lines = Queue()
+
+    def read():
+        collected = ""
+        while line := stream.readline():
+            collected += line
+            if expected in line:
+                lines.put((collected, line.split()[-1]))
+                return
+        lines.put((collected, None))
+
+    Thread(target=read, daemon=True).start()
+    collected, request_id = lines.get(timeout=30)
+    assert request_id is not None, collected
+    return collected, request_id
 
 
 def test_cli_rejects_missing_model_credential_without_exposing_arguments(tmp_path):
@@ -42,7 +64,8 @@ def test_cli_rejects_missing_model_credential_without_exposing_arguments(tmp_pat
     assert "ASTER_API_KEY" in result.stderr
 
 
-def test_cli_executes_and_saves_report(tmp_path):
+@pytest.mark.parametrize(("interactive", "stale"), [(False, False), (True, False), (True, True)])
+def test_cli_executes_and_saves_report(tmp_path, interactive, stale):
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,39 +119,73 @@ def test_cli_executes_and_saves_report(tmp_path):
         else [sys.executable, "-m", "aster_harness.task_cli"]
     )
     try:
-        completed = subprocess.run(
-            [
-                *cli,
-                "--repository",
-                str(source),
-                "--output",
-                str(tmp_path / "out"),
-                "--image",
-                image,
-                "--goal",
-                "change the note and test it",
-                "--base-url",
-                f"http://127.0.0.1:{server.server_port}/v1",
-                "--model",
-                "test",
-                "--context-window",
-                "4096",
-                "--max-tokens",
-                "128",
-                "--verify",
-                "test -s note.txt",
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=tmp_path,
-            timeout=30,
-        )
+        command = [
+            *cli,
+            "--repository",
+            str(source),
+            "--output",
+            str(tmp_path / "out"),
+            "--image",
+            image,
+            "--goal",
+            "change the note and test it",
+            "--base-url",
+            f"http://127.0.0.1:{server.server_port}/v1",
+            "--model",
+            "test",
+            "--context-window",
+            "4096",
+            "--max-tokens",
+            "128",
+            "--verify",
+            "test -s note.txt",
+            *(["--policy", "interactive"] if interactive else []),
+        ]
+        if interactive:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=tmp_path,
+            )
+            prefix = ""
+            try:
+                assert process.stderr is not None and process.stdin is not None
+                first_id = ""
+                for index in range(2):
+                    collected, current_id = _read_until(process.stderr, "Approval required: approve ")
+                    prefix += collected
+                    if index == 0:
+                        first_id = current_id
+                    process.stdin.write("approve " + (first_id if stale else current_id) + "\n")
+                    process.stdin.flush()
+                stdout, stderr = process.communicate(timeout=30)
+                completed = subprocess.CompletedProcess(command, process.returncode, stdout, prefix + stderr)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        else:
+            completed = subprocess.run(command, capture_output=True, text=True, env=env, cwd=tmp_path, timeout=30)
     finally:
         server.shutdown()
         thread.join()
         server.server_close()
+    if stale:
+        assert completed.returncode == 1, completed.stderr + completed.stdout
+        report = json.loads(completed.stdout)
+        assert report["reason"] == "failed"
+        assert report["verification"] == "not_run"
+        audit = Path(report["trace"]).parent / "approvals.jsonl"
+        assert json.loads(audit.read_text().splitlines()[-1])["decision"] == "denied"
+        return
     assert completed.returncode == 0, completed.stderr + completed.stdout
+    if interactive:
+        assert completed.stderr.count("Approval required") == 2
+        assert "printf" in completed.stderr
     report = json.loads(completed.stdout)
     assert report["reason"] == "completed"
     assert report["commands"][0]["exit_code"] == 0
@@ -139,7 +196,8 @@ def test_cli_executes_and_saves_report(tmp_path):
     assert (source / "note.txt").read_text() == "before\n"
 
 
-def test_cli_interrupt_waits_for_cleanup_and_returns_cancelled(tmp_path):
+@pytest.mark.parametrize("interactive", [False, True])
+def test_cli_interrupt_waits_for_cleanup_and_returns_cancelled(tmp_path, interactive):
     import json
     import signal
     import threading
@@ -198,7 +256,9 @@ def test_cli_interrupt_waits_for_cleanup_and_returns_cancelled(tmp_path):
             "128",
             "--verify",
             "echo partial > note; sleep 60",
+            *(["--policy", "interactive"] if interactive else []),
         ],
+        stdin=subprocess.PIPE if interactive else None,
         cwd=tmp_path,
         env={**os.environ, "ASTER_API_KEY": "cli-cancel-secret"},
         stdout=subprocess.PIPE,
@@ -207,19 +267,21 @@ def test_cli_interrupt_waits_for_cleanup_and_returns_cancelled(tmp_path):
     )
     try:
         assert process.stderr is not None
-        while line := process.stderr.readline():
-            if "tool_execution_start" in line:
-                break
+        _read_until(process.stderr, "Approval required" if interactive else "tool_execution_start")
+        if interactive:
+            assert process.stdin is not None
+            process.stdin.write("y")
+            process.stdin.flush()
         else:
-            raise AssertionError("verification did not start")
-        time.sleep(0.5)
+            time.sleep(0.5)
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=20)
         assert process.returncode == 130, stderr + stdout
         result = json.loads(stdout)
         assert result["reason"] == "cancelled"
-        assert result["verification"] == "incomplete"
-        assert result["patch_complete"] is False
+        assert result["verification"] == ("not_run" if interactive else "incomplete")
+        if not interactive:
+            assert result["patch_complete"] is False
     finally:
         if process.poll() is None:
             process.kill()

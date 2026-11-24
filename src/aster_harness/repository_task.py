@@ -11,7 +11,7 @@ import math
 import os
 import tarfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -22,12 +22,13 @@ import httpx
 from ._task_budget import TaskBudget
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
 from ._task_patch import create_patch
-from .abort import AbortController
+from .abort import AbortController, AbortSignal
 from .coding_tools import create_coding_tools
 from .harness.agent_harness import AgentHarness
 from .harness.session import InMemorySessionStorage, Session
 from .harness.types import ExecutionEnv
 from .models import Models
+from .types import AgentTool, AgentToolResult, AgentToolUpdateCallback
 
 
 def _redact(value: Any, secret: str) -> Any:
@@ -90,6 +91,12 @@ class TaskConfig:
     task_timeout: float = 1800
     max_model_attempts: int = 40
     token_budget: int = 200_000
+    policy: Literal["autonomous", "interactive"] = "autonomous"
+    approval_tools: tuple[str, ...] = ("bash",)
+    approval_handler: Callable[[dict[str, Any]], Awaitable[bool | None]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    approval_timeout: float = 300
 
 
 @dataclass(frozen=True)
@@ -153,6 +160,12 @@ def _archive_source(path: Path, limit: int) -> bytes:
 
 
 def _validate(config: TaskConfig) -> tuple[Path, Path]:
+    if config.policy not in ("autonomous", "interactive"):
+        raise ValueError("invalid execution policy")
+    if not math.isfinite(config.approval_timeout) or config.approval_timeout <= 0 or config.approval_timeout > 300:
+        raise ValueError("approval timeout must be between zero and 300 seconds")
+    if any(name not in {"read", "write", "edit", "bash"} for name in config.approval_tools):
+        raise ValueError("unknown approval tool")
     source = Path(config.repository).resolve()
     if not source.is_dir():
         raise ValueError("repository must be an existing directory")
@@ -378,6 +391,112 @@ class RepositoryTask:
             raise DockerError(error.decode(errors="replace").strip() or f"docker exited {status}")
         return output
 
+    def _audit_approval(self, record: dict[str, Any]) -> None:
+        if self._trace_path is None:
+            raise DockerError("approval audit storage unavailable")
+        data = (json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n").encode()
+        path = self._trace_path.parent / "approvals.jsonl"
+        if (path.stat().st_size if path.exists() else 0) + len(data) > self.config.trace_bytes:
+            raise DockerError("approval audit exceeds configured storage limit")
+        try:
+            with path.open("ab") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as exc:
+            raise DockerError(f"approval audit commit failed: {exc}") from exc
+
+    async def _authorize(self, name: str, call_id: str, args: Any, signal: AbortSignal | None) -> Any:
+        self._check_stopped()
+        if signal is not None:
+            signal.throw_if_aborted()
+        # Canonical JSON is both the immutable authorization subject and the execution copy.
+        encoded = json.dumps(args, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        snapshot = json.loads(encoded)
+        if name not in {"read", "write", "edit", "bash"} or _contains_secret(snapshot, self.config.api_key):
+            raise DockerError("tool denied by task restrictions")
+        if self.config.policy == "interactive" and (name == "bash" or name in self.config.approval_tools):
+            request = {
+                "task_id": self.task_id,
+                "agent_id": self.agent_id,
+                "run_id": self.run_id,
+                "tool_call_id": call_id,
+                "tool_name": name,
+                "arguments": snapshot,
+                "request_id": uuid.uuid4().hex,
+            }
+            self._audit_approval({"type": "request", **request})
+            self._emit(
+                {
+                    "type": "approval_waiting",
+                    "toolName": name,
+                    "toolCallId": call_id,
+                    "request": json.loads(json.dumps(request)),
+                }
+            )
+            answer: bool | None = None
+            outcome = "unavailable"
+            handler = self.config.approval_handler
+            if handler is not None:
+                waiting = asyncio.ensure_future(handler(json.loads(json.dumps(request))))
+                stopped = asyncio.create_task(self._verification_abort.signal.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {waiting, stopped}, timeout=self.config.approval_timeout, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if stopped in done:
+                        outcome = "cancelled"
+                    elif waiting in done:
+                        try:
+                            answer = waiting.result()
+                            outcome = "approved" if answer is True else "denied"
+                        except (Exception, asyncio.CancelledError):
+                            outcome = "error"
+                    else:
+                        outcome = "expired"
+                finally:
+                    waiting.cancel()
+                    stopped.cancel()
+                    # Do not wait on an uncooperative approval provider.
+            self._audit_approval(
+                {
+                    "type": "decision",
+                    "request_id": request["request_id"],
+                    "task_id": self.task_id,
+                    "agent_id": self.agent_id,
+                    "run_id": self.run_id,
+                    "tool_call_id": call_id,
+                    "decision": outcome,
+                }
+            )
+            self._emit({"type": "approval_decision", "toolName": name, "toolCallId": call_id, "reason": outcome})
+            if outcome != "approved":
+                raise DockerError("approval " + outcome)
+        self._check_stopped()
+        if signal is not None:
+            signal.throw_if_aborted()
+        return json.loads(encoded)
+
+    def _protected_tools(self, env: ExecutionEnv) -> list[AgentTool]:
+        tools = create_coding_tools(env)
+        for tool in tools:
+            original, name = tool.execute, tool.name
+
+            async def execute(
+                call_id: str,
+                args: Any,
+                signal: AbortSignal | None,
+                update: AgentToolUpdateCallback | None,
+                *,
+                original: Any = original,
+                name: str = name,
+            ) -> AgentToolResult:
+                frozen = await self._authorize(name, call_id, args, signal)
+                return cast(AgentToolResult, await original(call_id, frozen, signal, update))
+
+            tool.execute = execute
+        return tools
+
     async def _run(self) -> TaskResult:
         cfg = self.config
         env = DockerTaskEnv(
@@ -524,7 +643,7 @@ class RepositoryTask:
                             "maxTokens": cfg.max_tokens,
                         },
                         "systemPrompt": "Work only in /workspace. Use the provided tools to complete the repository task.",
-                        "tools": create_coding_tools(cast(ExecutionEnv, env)),
+                        "tools": self._protected_tools(cast(ExecutionEnv, env)),
                     }
                 )
                 self._harness = harness
@@ -552,6 +671,9 @@ class RepositoryTask:
                     error = str(reply.get("errorMessage") or reply.get("stopReason"))
                 if reason == "completed" and cfg.verification_command:
                     verify_id = "verification-" + uuid.uuid4().hex
+                    await self._authorize(
+                        "bash", verify_id, {"command": cfg.verification_command}, self._verification_abort.signal
+                    )
                     self._emit(
                         {
                             "type": "tool_execution_start",

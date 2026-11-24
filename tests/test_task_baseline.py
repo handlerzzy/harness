@@ -143,7 +143,24 @@ async def test_cancel_preserves_an_explicitly_incomplete_patch(tmp_path: Path) -
         )
         task.subscribe(lambda event: started.set() if event.get("type") == "tool_execution_start" else None)
         await asyncio.wait_for(started.wait(), 10)
-        await asyncio.sleep(0.5)
+
+        async def wait_for_partial_file():
+            while True:
+                process = await asyncio.create_subprocess_exec(
+                    "docker",
+                    "exec",
+                    task.container,
+                    "test",
+                    "-f",
+                    "/workspace/partial.txt",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                if await process.wait() == 0:
+                    return
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(wait_for_partial_file(), 10)
         await task.cancel()
         result = await asyncio.wait_for(task.result(), 20)
     assert result.reason == "cancelled", result.error
