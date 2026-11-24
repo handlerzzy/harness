@@ -70,7 +70,7 @@ python examples/coding_task.py --cwd /tmp/new-aster-task --report /tmp/aster-liv
 
 ## 受限仓库任务
 
-Linux 上安装发行包后，可使用 Docker 和 Git 在一次性任务副本中运行单 Agent。镜像必须预装项目依赖并以本机固定的 `sha256:` 镜像 ID 指定；容器禁网，模型请求由宿主发出。任务目录必须位于源仓库之外。
+Linux 上安装发行包后，可使用 Docker 和 Git 在一次性任务副本中运行仓库任务。镜像必须预装项目依赖并以本机固定的 `sha256:` 镜像 ID 指定；容器禁网，模型请求由宿主发出。任务目录必须位于源仓库之外。
 
 ```bash
 export ASTER_API_KEY="your-api-key"
@@ -87,6 +87,10 @@ aster-task --repository /path/to/repo --output /path/to/task-results \
 默认 `autonomous` 策略允许主 Agent 在上述固定容器限制内执行工具。加上 `--policy interactive` 后，Shell 和 `--verify` 命令每次执行前都需要输入提示中的 `approve <请求 ID>`；可重复使用 `--approve-tool write` 等选项让其他工具也需要审批。每次请求和决定写入任务目录的 `approvals.jsonl`，审批默认五分钟内有效，任务取消或截止时间会终止等待。无回答、拒绝、审批渠道或记录失败均不执行对应操作。
 
 Python 应用可向 `TaskConfig` 传入 `policy="interactive"` 和异步 `approval_handler`；处理函数接收包含任务、运行、工具调用 ID 与实际参数的字典，只能返回 `True` 批准该次调用。工具审批不改变容器隔离和资源限制。
+
+主 Agent 可用 `delegate` 发起一个后台只读调查：启动结果包含子运行 ID 和快照版本，`child_started`、`child_start_failed`、`child_completed` 事件区分启动和最终结局。子 Agent 使用独立 Session，只能用 `read_snapshot` 读取快照中的相对路径；结果包含结论、已读证据、未解决问题及终止原因。快照在工具顺序执行的安全边界创建，包含任务副本中的未提交和未跟踪文件；创建时若发现其他容器进程则拒绝。主工具以无特权 UID 1000 运行；归档存于只有内部快照操作可访问的容器 `/snapshots` 限额空间，子读取还会验证内容摘要。快照生成时的临时文件计入工作区限额，最终归档计入 `TaskConfig.snapshot_bytes`（默认 64 MiB）；空间不足时调查启动失败。
+
+子调查完成后，主 Agent 的写入、编辑及任意 Shell 操作会保守地要求先以 `verify_evidence` 读取每个子 Agent 实际读取过的路径。该工具返回当前文件内容，或明确标记文件不存在或不是普通文件；实际写入前会再次核对当前状态。任何写操作后都须重新验证，避免推测 Shell 命令的影响范围。`verify_evidence` 遵守配置的 read 审批策略。父子请求、重试、压缩和 Session 存储共享任务预算；取消会停止子工作并等待清理。子结果在限制内保存到 `child-results.jsonl`，保存失败通过任务结果和子完成事件明确报告。子结果作为不可信证据，不能替代审批或独立验收。
 
 报告分别记录 Agent 终止原因、普通 Shell 命令结果和产物可用性；`--verify` 指定任务副本中的普通验证命令，其通过不代表独立验收通过。CLI 在任务完成、补丁非空且完整、Session 完整、验证命令及所有其他命令成功时返回 0；取消返回 130，其余情况返回非零值。产物保留在本地，可能包含仓库内容和任务输出，应按本地数据管理。
 

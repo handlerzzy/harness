@@ -78,7 +78,7 @@ async def test_known_usage_is_reported_and_limits_output(tmp_path: Path) -> None
                 context_window=4096,
                 max_tokens=128,
                 http_client=client,
-                token_budget=2500,
+                token_budget=5000,
             )
         )
         result = await asyncio.wait_for(task.result(), 30)
@@ -276,7 +276,7 @@ async def test_automatic_compaction_uses_the_same_budget(tmp_path: Path) -> None
                 api_key="secret-unique",
                 base_url="https://example.invalid/v1",
                 model_id="test",
-                context_window=8192,
+                context_window=10000,
                 max_tokens=128,
                 http_client=client,
             )

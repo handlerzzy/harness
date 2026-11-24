@@ -23,10 +23,14 @@ p = pathlib.Path(name)
 if not p.is_absolute(): p = root / p
 p = p.resolve(strict=False)
 if p != root and root not in p.parents: raise ValueError('path outside workspace')
-if op == 'read':
+if op in ('read', 'evidence'):
+    if op == 'evidence' and not p.is_file():
+        sys.stdout.buffer.write(b'O' if p.exists() else b'M')
+        sys.exit(0)
     with p.open('rb') as f:
         data = f.read(int(sys.argv[3]) + 1)
     if len(data) > int(sys.argv[3]): raise ValueError('file exceeds output limit')
+    if op == 'evidence': sys.stdout.buffer.write(b'F')
     sys.stdout.buffer.write(data)
 elif op in ('write', 'append'):
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -254,22 +258,28 @@ class DockerTaskEnv:
         self.interrupted_export_error: str | None = None
         self.output_paths: list[str] = []
         self.fatal_error: str | None = None
+        self._stop_lock = asyncio.Lock()
+        self._stopped = False
 
     async def stop(self) -> None:
-        try:
-            code, output, error = await run_docker(
-                ["exec", self.container, "tar", "-cf", "-", "-C", "/workspace", "."],
-                limit=self.workspace_limit + 8 * 1024**2,
-                timeout_seconds=min(self.command_timeout, 5),
-            )
+        async with self._stop_lock:
+            if self._stopped:
+                return
+            try:
+                code, output, error = await run_docker(
+                    ["exec", self.container, "tar", "-cf", "-", "-C", "/workspace", "."],
+                    limit=self.workspace_limit + 8 * 1024**2,
+                    timeout_seconds=min(self.command_timeout, 5),
+                )
+                if code:
+                    raise DockerError(error.decode(errors="replace"))
+                self.interrupted_archive = output
+            except Exception as exc:
+                self.interrupted_export_error = str(exc)
+            code, _, error = await run_docker(["kill", self.container], timeout_seconds=15)
             if code:
-                raise DockerError(error.decode(errors="replace"))
-            self.interrupted_archive = output
-        except Exception as exc:
-            self.interrupted_export_error = str(exc)
-        code, _, error = await run_docker(["kill", self.container], timeout_seconds=15)
-        if code:
-            raise DockerError(f"could not stop task container: {error.decode(errors='replace')}")
+                raise DockerError(f"could not stop task container: {error.decode(errors='replace')}")
+            self._stopped = True
 
     async def check_workspace_capacity(self) -> None:
         code, output, error = await run_docker(
@@ -277,6 +287,7 @@ class DockerTaskEnv:
                 "exec",
                 self.container,
                 "python",
+                "-I",
                 "-c",
                 "import os; s=os.statvfs('/workspace'); print(s.f_bavail, s.f_favail)",
             ],
@@ -296,7 +307,7 @@ class DockerTaskEnv:
             "print(m['oom'], m['oom_kill'], p['max'])"
         )
         code, output, error = await run_docker(
-            ["exec", self.container, "python", "-c", script], timeout_seconds=self.command_timeout
+            ["exec", self.container, "python", "-I", "-c", script], timeout_seconds=self.command_timeout
         )
         if code:
             raise DockerError("cannot check resource events: " + error.decode(errors="replace"))
@@ -307,9 +318,9 @@ class DockerTaskEnv:
         if data is not None and len(data) > self.output_limit:
             raise DockerError("file input exceeds limit")
         code, output, error = await run_docker(
-            ["exec", "-i", self.container, "python", "-c", _FILE_PROGRAM, op, path, str(self.output_limit)],
+            ["exec", "-i", self.container, "python", "-I", "-c", _FILE_PROGRAM, op, path, str(self.output_limit)],
             data=data,
-            limit=self.output_limit,
+            limit=self.output_limit + 1,
             timeout_seconds=self.command_timeout,
             signal=signal,
             on_stop=self.stop,
@@ -326,6 +337,10 @@ class DockerTaskEnv:
             return ok(await self._file("read", path, None, signal))
         except (DockerError, OSError, TimeoutError) as exc:
             return err(FileError("unknown", str(exc), path, exc))
+
+    async def read_evidence(self, path: str, signal: AbortSignal | None = None) -> bytes:
+        """Return a tagged current file, missing path, or non-file entry."""
+        return await self._file("evidence", path, None, signal)
 
     async def read_text_file(self, path: str, signal: AbortSignal | None = None) -> Result[str, FileError]:
         result = await self.read_binary_file(path, signal)
@@ -369,7 +384,7 @@ class DockerTaskEnv:
             before = await self.resource_events()
             nonce = "aster-monitor-" + uuid.uuid4().hex
             code, stdout, stderr = await run_docker(
-                ["exec", "-i", "-w", self.cwd, self.container, "python", "-c", _TRACE_PROGRAM, command],
+                ["exec", "-i", "-w", self.cwd, self.container, "python", "-I", "-c", _TRACE_PROGRAM, command],
                 data=(nonce + "\n").encode(),
                 limit=self.output_limit,
                 timeout_seconds=timeout,
