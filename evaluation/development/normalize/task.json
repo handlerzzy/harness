@@ -1,0 +1,1 @@
+{"id": "normalize-v1", "split": "development", "goal": "Fix normalize to strip surrounding whitespace and then lowercase the text.", "image": "sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258", "acceptance": "Strip text and then lowercase the result."}

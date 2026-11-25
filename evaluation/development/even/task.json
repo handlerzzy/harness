@@ -1,0 +1,1 @@
+{"id": "even-v1", "split": "development", "goal": "Fix is_even so it returns true exactly for even integers.", "image": "sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258", "acceptance": "Return whether n modulo 2 equals 0."}

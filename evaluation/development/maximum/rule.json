@@ -1,0 +1,5 @@
+{
+  "python_ast": {
+    "solution.py": "def maximum(a, b):\n    return a if a > b else b\n"
+  }
+}

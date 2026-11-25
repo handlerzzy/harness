@@ -29,6 +29,7 @@ dependencies = [
 
 [project.scripts]
 aster-task = "aster_harness.task_cli:main"
+aster-evaluate = "aster_harness.evaluation_cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -54,6 +55,7 @@ include = [
   "/src/aster_harness",
   "/tests",
   "/examples",
+  "/evaluation",
   "/scripts",
   "/docs",
   "/.github/workflows",

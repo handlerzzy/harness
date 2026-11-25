@@ -1,0 +1,1 @@
+{"id": "maximum-v1", "split": "development", "goal": "Fix maximum to return the greater argument.", "image": "sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258", "acceptance": "Select a when it is greater than b, otherwise b."}

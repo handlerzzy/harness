@@ -1,0 +1,5 @@
+{
+  "python_ast": {
+    "solution.py": "def normalize(text):\n    return text.strip().lower()\n"
+  }
+}

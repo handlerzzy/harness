@@ -1,0 +1,7 @@
+{
+  "id": "addition-v1",
+  "split": "development",
+  "goal": "Fix add(a, b) so it returns the sum of its arguments.",
+  "image": "sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258",
+  "acceptance": "The add function has the specified two-argument addition implementation."
+}
