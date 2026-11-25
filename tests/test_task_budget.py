@@ -253,7 +253,7 @@ async def test_automatic_compaction_uses_the_same_budget(tmp_path: Path) -> None
         if len(requests) == 1:
             body = sse(
                 tool_chunk(
-                    call(0, json.dumps({"command": "python -c 'print(\"x\" * 30000)'"}), call_id="c1", name="bash"),
+                    call(0, json.dumps({"command": "printf x #" + "x" * 30000}), call_id="c1", name="bash"),
                     finish="tool_calls",
                 )
             )
