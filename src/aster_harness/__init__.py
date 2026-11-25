@@ -1,5 +1,6 @@
 """Aster Harness: a Python agent runtime derived from Pi's agent core."""
 
+from ._task_observability import LangfuseConfig
 from ._utils import JS_UNDEFINED
 from .abort import AbortController, AbortSignal
 from .agent import Agent, AgentOptions, AgentState
@@ -78,6 +79,7 @@ __all__ = [
     "BeforeToolCallResult",
     "CustomAgentMessages",
     "EventStream",
+    "LangfuseConfig",
     "Model",
     "Models",
     "PrepareNextTurnContext",

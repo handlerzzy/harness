@@ -225,3 +225,11 @@ uv build
 - [PARITY](PARITY.md)：继承的运行时实现与上游模块对应关系。
 
 本项目采用 [MIT License](LICENSE)，保留 Mario Zechner 与 Wesley Zhang 的原始版权声明。
+
+### 可选 Langfuse 观测
+
+默认不连接外部观测服务。显式设置 `LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY`，并向 `aster-task` 添加 `--langfuse-url https://cloud.langfuse.com` 才会启用 Langfuse 的 OTLP/HTTP 导出；自托管实例可提供自己的地址。最终 JSON 报告的 `observability` 包含 `enabled`、`sent`、`failed`、`dropped`、`pending` 和 `root_sent` 状态；`sent` 仅统计接收端确认的任务事件，`root_sent` 单独标记根轨迹是否被接收端确认。确认表示接收端接受了导出请求，并不保证平台后续展示或存储成功。队列、单次请求与结束时刷新均有上限；平台不可用不会改变任务结果。审批的本地审计仍是执行门禁。
+
+默认仅导出事件类型、随机任务/Agent/run 标识、有限的数值预算和允许的状态等元数据，不发送提示词、代码、命令、工具输出或自由文本错误。模型提供的工具调用 ID 通过 SHA-256 摘要关联，避免其携带的自由文本泄露。`--langfuse-raw-content` 会显式允许上传经过凭据筛选的事件内容；请仅在信任接收平台时使用。该选项不上传本地 Session 或产物文件，也不删除它们。
+
+SDK 可通过 `TaskConfig(observability=LangfuseConfig(...))` 启用，`LangfuseConfig` 的 `include_raw_content` 默认为 `False`；运行中可调用 `task.observability_status()` 查看计数，结果对象同样包含计数及 `agent_id`、`run_id`。传入自定义 `http_client` 时由调用方负责关闭。原文过滤会移除配置的模型与 Langfuse 凭据、敏感字段和错误字段，但原文中仍可能包含其他机密，应谨慎启用。

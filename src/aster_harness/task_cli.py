@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ._task_observability import LangfuseConfig
 from .repository_task import TaskConfig, _redact, start_task
 
 
@@ -34,6 +35,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--token-budget", type=int, default=200_000)
     p.add_argument("--policy", choices=("autonomous", "interactive"), default="autonomous")
     p.add_argument("--approve-tool", action="append", choices=("read", "write", "edit", "bash"), default=[])
+    p.add_argument("--langfuse-url", help="Opt in to Langfuse OTLP export; keys come from environment")
+    p.add_argument("--langfuse-raw-content", action="store_true", help="Also export filtered task event content")
     return p
 
 
@@ -83,6 +86,16 @@ async def _approval(request: dict[str, Any]) -> bool | None:
 
 
 async def run(args: argparse.Namespace, api_key: str) -> int:
+    if args.langfuse_raw_content and not args.langfuse_url:
+        raise ValueError("--langfuse-raw-content requires --langfuse-url")
+    observability = None
+    if args.langfuse_url:
+        observability = LangfuseConfig(
+            base_url=args.langfuse_url,
+            public_key=os.environ.get("LANGFUSE_PUBLIC_KEY", ""),
+            secret_key=os.environ.get("LANGFUSE_SECRET_KEY", ""),
+            include_raw_content=args.langfuse_raw_content,
+        )
     task = await start_task(
         TaskConfig(
             repository=args.repository,
@@ -104,6 +117,7 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             policy=args.policy,
             approval_tools=tuple(dict.fromkeys(["bash", *args.approve_tool])),
             approval_handler=_approval if args.policy == "interactive" else None,
+            observability=observability,
         )
     )
 

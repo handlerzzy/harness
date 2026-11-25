@@ -25,6 +25,7 @@ import httpx
 from ._task_budget import TaskBudget
 from ._task_delegation import Delegation
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
+from ._task_observability import LangfuseConfig, LangfuseExporter
 from ._task_patch import create_patch
 from .abort import AbortController, AbortSignal
 from .coding_tools import ShellCommandError, create_coding_tools
@@ -103,6 +104,7 @@ class TaskConfig:
         default=None, repr=False, compare=False
     )
     approval_timeout: float = 300
+    observability: LangfuseConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +135,18 @@ class TaskResult:
     child_reports: Path | None = None
     child_reports_error: str | None = None
     evidence: tuple[dict[str, Any], ...] = ()
+    agent_id: str | None = None
+    run_id: str | None = None
+    observability: dict[str, Any] = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "sent": 0,
+            "root_sent": False,
+            "failed": 0,
+            "dropped": 0,
+            "pending": 0,
+        }
+    )
 
 
 class _LimitedBuffer(io.BytesIO):
@@ -169,6 +183,8 @@ def _archive_source(path: Path, limit: int) -> bytes:
 
 
 def _validate(config: TaskConfig) -> tuple[Path, Path]:
+    if config.observability is not None:
+        config.observability.validate()
     if config.policy not in ("autonomous", "interactive"):
         raise ValueError("invalid execution policy")
     if not math.isfinite(config.approval_timeout) or config.approval_timeout <= 0 or config.approval_timeout > 300:
@@ -238,6 +254,9 @@ class RepositoryTask:
         self.task_id = uuid.uuid4().hex
         self.agent_id = uuid.uuid4().hex
         self.run_id = uuid.uuid4().hex
+        self._observability = (
+            LangfuseExporter(config.observability, self.task_id, config.api_key) if config.observability else None
+        )
         self.container = "aster-task-" + self.task_id
         self._listeners: list[Callable[[dict[str, Any]], object]] = []
         self._harness: AgentHarness | None = None
@@ -271,6 +290,12 @@ class RepositoryTask:
         self._evidence_failures: list[dict[str, Any]] = []
         self._evidence_read_bytes = 0
         self._runner = asyncio.create_task(self._run())
+
+    def observability_status(self) -> dict[str, Any]:
+        """Return current bounded exporter counters without waiting for network I/O."""
+        if self._observability is None:
+            return {"enabled": False, "sent": 0, "root_sent": False, "failed": 0, "dropped": 0, "pending": 0}
+        return self._observability.status()
 
     def subscribe(self, listener: Callable[[dict[str, Any]], object]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -360,6 +385,11 @@ class RepositoryTask:
                     self._trace_size += len(data)
                 except OSError as exc:
                     self._trace_error = f"task trace write failed: {exc}"
+        if self._observability is not None:
+            try:
+                self._observability.emit(wrapped)
+            except Exception:
+                self._observability.dropped += 1
         for listener in list(self._listeners):
             try:
                 listener(wrapped)
@@ -1214,6 +1244,14 @@ class RepositoryTask:
                 if reason != "cleanup_error":
                     reason = "failed"
                 error = f"{error}; {self._trace_error}" if error else self._trace_error
+        observability = self.observability_status()
+        if self._observability:
+            try:
+                observability = await self._observability.close()
+            except Exception:
+                # Telemetry cannot change task execution or approval semantics.
+                observability = self._observability.status()
+                observability["failed"] += 1
         commands = tuple(self._commands.values())
         verification: Literal["passed", "failed", "not_run", "incomplete"] = "not_run"
         verification_commands = [command for command in commands if command.get("verification")]
@@ -1246,6 +1284,9 @@ class RepositoryTask:
             resources_released=reason != "cleanup_error",
             child_reports=self._child_reports,
             child_reports_error=self._child_reports_error,
+            observability=observability,
+            agent_id=self.agent_id,
+            run_id=self.run_id,
             evidence=tuple(self._evidence_failures)
             + tuple(
                 {
