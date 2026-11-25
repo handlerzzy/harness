@@ -9,6 +9,8 @@ import io
 import json
 import math
 import os
+import re
+import stat
 import tarfile
 import uuid
 from collections.abc import Awaitable, Callable
@@ -24,10 +26,10 @@ from ._task_delegation import Delegation
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
 from ._task_patch import create_patch
 from .abort import AbortController, AbortSignal
-from .coding_tools import create_coding_tools
+from .coding_tools import ShellCommandError, create_coding_tools
 from .harness.agent_harness import AgentHarness
 from .harness.session import InMemorySessionStorage, Session
-from .harness.types import ExecutionEnv
+from .harness.types import ExecutionEnv, get_or_throw
 from .models import Models
 from .types import AgentTool, AgentToolResult, AgentToolUpdateCallback
 
@@ -129,6 +131,7 @@ class TaskResult:
     resources_released: bool | None = None
     child_reports: Path | None = None
     child_reports_error: str | None = None
+    evidence: tuple[dict[str, Any], ...] = ()
 
 
 class _LimitedBuffer(io.BytesIO):
@@ -263,6 +266,8 @@ class RepositoryTask:
         self._trace_error: str | None = None
         self._commands: dict[str, dict[str, Any]] = {}
         self._command_log_size = 0
+        self._evidence_refs: dict[str, dict[str, Any]] = {}
+        self._evidence_read_bytes = 0
         self._runner = asyncio.create_task(self._run())
 
     def subscribe(self, listener: Callable[[dict[str, Any]], object]) -> Callable[[], None]:
@@ -408,7 +413,7 @@ class RepositoryTask:
         if self._stop_reason is not None:
             raise DockerError("task stopped: " + self._stop_reason)
 
-    def _save_child_report(self, report: dict[str, Any]) -> None:
+    def _save_child_report(self, report: dict[str, Any]) -> dict[str, Any]:
         if self._trace_path is None:
             raise DockerError("task storage is unavailable")
         if self._child_reports_unusable:
@@ -436,6 +441,23 @@ class RepositoryTask:
             raise
         self._session_bytes[0] += len(data)
         self._child_reports = path
+        reference = uuid.uuid4().hex
+        self._evidence_refs[reference] = {
+            "kind": "report",
+            "path": path,
+            "offset": original_size,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "owner": self.agent_id,
+            "snapshot_version": report.get("snapshot_version"),
+        }
+        return {
+            "evidence_ref": reference,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "snapshot_version": report.get("snapshot_version"),
+            "available": True,
+        }
 
     async def _checked(self, args: list[str], **options: Any) -> bytes:
         status, output, error = await run_docker(args, **options)
@@ -544,12 +566,34 @@ class RepositoryTask:
                 name: str = name,
             ) -> AgentToolResult:
                 frozen = await self._authorize(name, call_id, args, signal)
-                if name in {"write", "edit", "bash"}:
-                    async with self._delegation.evidence_lock:
-                        await self._verify_delegation_evidence(cast(DockerTaskEnv, env), signal)
-                        self._delegation.verified.clear()
-                        return cast(AgentToolResult, await original(call_id, frozen, signal, update))
-                return cast(AgentToolResult, await original(call_id, frozen, signal, update))
+                try:
+                    if name in {"write", "edit", "bash"}:
+                        async with self._delegation.evidence_lock:
+                            await self._verify_delegation_evidence(cast(DockerTaskEnv, env), signal)
+                            self._delegation.verified.clear()
+                            result = cast(AgentToolResult, await original(call_id, frozen, signal, update))
+                            return await self._preview_tool_result(result, env, signal)
+                    result = cast(AgentToolResult, await original(call_id, frozen, signal, update))
+                    return await self._preview_tool_result(result, env, signal)
+                except Exception as exc:
+                    if name == "bash" and "/workspace/.task-output-" in str(exc):
+                        match = re.search(r"/workspace/\.task-output-[0-9a-f]+\.log", str(exc))
+                        if match:
+                            result = await self._preview_tool_result(
+                                {
+                                    "content": [{"type": "text", "text": str(exc)}],
+                                    "details": {
+                                        "fullOutputPath": match.group(),
+                                        "captureSha256": exc.capture.get("captureSha256")
+                                        if isinstance(exc, ShellCommandError)
+                                        else None,
+                                    },
+                                },
+                                env,
+                                signal,
+                            )
+                            raise DockerError(str(result["content"][0]["text"])) from exc
+                    raise
 
             tool.execute = execute
 
@@ -592,10 +636,46 @@ class RepositoryTask:
                 if data[:1] == b"F"
                 else ("[current path is absent]" if data == b"M" else "[current path is not a regular file]")
             )
+            if data[:1] == b"F" and len(data) - 1 > 4096:
+                return await self._preview_tool_result(
+                    {
+                        "content": [{"type": "text", "text": content}],
+                        "details": {
+                            "fullOutputPath": path,
+                            "truncated": True,
+                            "captureSha256": hashlib.sha256(data[1:]).hexdigest(),
+                        },
+                    },
+                    env,
+                    signal,
+                )
             return {"content": [{"type": "text", "text": content}], "details": {}}
+
+        async def read_evidence(
+            call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            frozen = await self._authorize("read", call_id, args, signal)
+            return await self._read_reference(frozen, self.agent_id, signal)
 
         tools.extend(
             [
+                AgentTool(
+                    "read_evidence",
+                    "Read evidence",
+                    "Read at most 4096 bytes of an authorized evidence reference.",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "ref": {"type": "string"},
+                            "offset": {"type": "integer", "minimum": 0},
+                            "length": {"type": "integer", "minimum": 1, "maximum": 4096},
+                        },
+                        "required": ["ref", "offset", "length"],
+                        "additionalProperties": False,
+                    },
+                    read_evidence,
+                    execution_mode="sequential",
+                ),
                 AgentTool(
                     "delegate",
                     "Delegate",
@@ -650,6 +730,120 @@ class RepositoryTask:
             ]
         )
         return tools
+
+    async def _preview_tool_result(
+        self, result: AgentToolResult, env: ExecutionEnv, signal: AbortSignal | None
+    ) -> AgentToolResult:
+        details = result.get("details") or {}
+        path = details.get("fullOutputPath")
+        if not path:
+            return result
+        try:
+            data = get_or_throw(await env.read_binary_file(path, signal))
+            reference = uuid.uuid4().hex
+            digest = hashlib.sha256(data).hexdigest()
+            if "captureSha256" in details and details["captureSha256"] != digest:
+                raise DockerError("captured output does not match its retained log")
+            self._evidence_refs[reference] = {
+                "kind": "workspace",
+                "path": path,
+                "sha256": digest,
+                "size": len(data),
+                "owner": self.agent_id,
+            }
+            evidence = {"evidence_ref": reference, "sha256": digest, "size": len(data), "available": True}
+        except Exception:
+            evidence = {"available": False, "reason": "evidence could not be retained or read"}
+        content = result.get("content", [])
+        for item in content:
+            if item.get("type") == "text":
+                text = str(item.get("text", "")).replace(str(path), "[evidence reference]")
+                item["text"] = (
+                    text.encode()[-2048:].decode("utf-8", errors="replace")
+                    + "\n[Output truncated; "
+                    + json.dumps(evidence)
+                    + "]"
+                )
+        details.pop("fullOutputPath", None)
+        if "output" in details:
+            details["output"] = str(details["output"]).encode()[-2048:].decode("utf-8", errors="replace")
+        details.update(evidence)
+        result["details"] = details
+        return result
+
+    async def _read_reference(self, args: dict[str, Any], actor: str, signal: AbortSignal | None) -> AgentToolResult:
+        self._check_stopped()
+        if signal:
+            signal.throw_if_aborted()
+        ref = self._evidence_refs.get(args["ref"])
+        if ref is None or (actor != self.agent_id and ref["owner"] != actor):
+            raise DockerError("evidence reference unavailable or unauthorized")
+        offset, length = args["offset"], args["length"]
+        if type(offset) is not int or offset < 0 or type(length) is not int or not 1 <= length <= 4096:
+            raise DockerError("invalid evidence range")
+        if self._evidence_read_bytes + length > self.config.output_bytes:
+            raise DockerError("evidence read budget exhausted")
+        self._evidence_read_bytes += length
+        try:
+            if ref["kind"] == "report":
+                fd = os.open(ref["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise DockerError("evidence is not a regular file")
+                    data = os.pread(fd, ref["size"], ref["offset"])
+                finally:
+                    os.close(fd)
+            elif ref["kind"] == "snapshot":
+                data = await ref["snapshot"].read(
+                    ref["path"], self.config.output_bytes, signal, self._delegation._stop_container
+                )
+            else:
+                assert self._env is not None
+                data = get_or_throw(await self._env.read_binary_file(ref["path"], signal))
+        except Exception as exc:
+            raise DockerError("evidence reference unavailable") from exc
+        if len(data) != ref["size"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+            raise DockerError("evidence reference is stale or unavailable")
+        self._check_stopped()
+        if signal:
+            signal.throw_if_aborted()
+        content = (
+            data[offset : offset + length].decode("utf-8", errors="replace").encode()[:length].decode("utf-8", "ignore")
+        )
+        details = {
+            "ref": args["ref"],
+            "offset": offset,
+            "next_offset": min(offset + length, len(data)),
+            "size": len(data),
+            "sha256": ref["sha256"],
+            "snapshot_version": ref.get("snapshot_version"),
+        }
+        return {"content": [{"type": "text", "text": content}], "details": details}
+
+    def _retained_evidence_available(self, ref: dict[str, Any], logs: list[Path]) -> bool:
+        if ref["kind"] == "report":
+            if self._child_reports is None:
+                return False
+            path = ref["path"]
+            offset = ref["offset"]
+        elif ref["kind"] == "workspace":
+            path = next((log for log in logs if log.name == Path(ref["path"]).name), None)
+            offset = 0
+            if path is None:
+                return False
+        else:
+            return False
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return False
+                data = os.pread(fd, ref["size"] + (1 if offset == 0 and ref["kind"] == "workspace" else 0), offset)
+                return bool(len(data) == ref["size"] and hashlib.sha256(data).hexdigest() == ref["sha256"])
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
 
     async def _verify_delegation_evidence(self, env: DockerTaskEnv, signal: AbortSignal | None) -> None:
         for path in self._delegation.evidence:
@@ -1040,6 +1234,20 @@ class RepositoryTask:
             resources_released=reason != "cleanup_error",
             child_reports=self._child_reports,
             child_reports_error=self._child_reports_error,
+            evidence=tuple(
+                {
+                    "evidence_ref": key,
+                    "kind": value["kind"],
+                    "sha256": value["sha256"],
+                    "size": value["size"],
+                    "owner": value["owner"],
+                    "snapshot_version": value.get("snapshot_version"),
+                    "available": False,
+                    "artifact_available": self._retained_evidence_available(value, logs),
+                    "reason": "reference reads are unavailable after task cleanup",
+                }
+                for key, value in self._evidence_refs.items()
+            ),
         )
         try:
             report_path = self.storage / self.task_id / "report.json"

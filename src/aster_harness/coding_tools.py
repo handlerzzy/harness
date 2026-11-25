@@ -14,6 +14,12 @@ def _result(text: str, **details: Any) -> AgentToolResult:
     return {"content": [{"type": "text", "text": text}], "details": details}
 
 
+class ShellCommandError(RuntimeError):
+    def __init__(self, message: str, capture: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.capture = capture
+
+
 def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
     """Create text read/write/edit and bash tools using the supplied execution environment."""
     mutation_lock = asyncio.Lock()
@@ -22,8 +28,11 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
         _call_id: str, args: Any, signal: AbortSignal | None, _on_update: AgentToolUpdateCallback | None
     ) -> AgentToolResult:
         text = get_or_throw(await env.read_text_file(args["path"], signal))
-        truncated = truncate_head(text)
+        preview_bytes = getattr(env, "task_preview_bytes", None)
+        truncated = truncate_head(text, {"maxBytes": preview_bytes} if preview_bytes else None)
         if truncated["truncated"]:
+            if preview_bytes and not truncated["content"]:
+                truncated["content"] = text.encode()[:preview_bytes].decode("utf-8", errors="replace")
             path = get_or_throw(await env.absolute_path(args["path"], signal))
             return _result(
                 truncated["content"] + f"\n\n[Output truncated. Full output: {path}]",
@@ -60,7 +69,18 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
     ) -> AgentToolResult:
         captured = get_or_throw(
             await execute_shell_with_capture(
-                env, args["command"], {"timeout": args.get("timeout"), "abortSignal": signal, "signalExitCode": True}
+                env,
+                args["command"],
+                {
+                    "timeout": args.get("timeout"),
+                    "abortSignal": signal,
+                    "signalExitCode": True,
+                    **(
+                        {"captureDigest": True, "maxCaptureBytes": getattr(env, "task_preview_bytes", 4096)}
+                        if getattr(env, "task_capture_digest", False)
+                        else {}
+                    ),
+                },
             )
         )
         text = captured["output"] or "(no output)"
@@ -70,7 +90,7 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
             raise RuntimeError(text + "\n\nCommand aborted")
         text += f"\n\nExit code: {captured['exitCode']}"
         if captured["exitCode"] != 0:
-            raise RuntimeError(text)
+            raise ShellCommandError(text, captured)
         return _result(text, **captured)
 
     path = {"type": "string", "minLength": 1, "description": "File path, relative to cwd or absolute."}

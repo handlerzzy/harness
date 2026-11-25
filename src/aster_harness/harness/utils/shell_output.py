@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Mapping
 from typing import Any, TypeAlias
 
@@ -39,7 +40,9 @@ async def execute_shell_with_capture(
     output_chunks: list[str] = []
     output_code_units = 0
     total_bytes = 0
-    max_output_code_units = DEFAULT_MAX_BYTES * 2
+    captured_digest = hashlib.sha256()
+    max_capture_bytes = int(options.get("maxCaptureBytes", DEFAULT_MAX_BYTES))
+    max_output_code_units = max_capture_bytes * 2
     capture_error: ExecutionError | None = None
     on_chunk_callback = options.get("onChunk", options.get("on_chunk"))
     signal = options.get("abortSignal", options.get("abort_signal"))
@@ -94,7 +97,8 @@ async def execute_shell_with_capture(
         try:
             total_bytes += utf8_byte_length(chunk)
             text = sanitize_binary_output(chunk).replace("\r", "")
-            if total_bytes > DEFAULT_MAX_BYTES and writer_queue is None:
+            captured_digest.update(text.encode("utf-8"))
+            if total_bytes > max_capture_bytes and writer_queue is None:
                 ensure_full_output("".join(output_chunks) + text)
             else:
                 append_full_output(text)
@@ -112,7 +116,7 @@ async def execute_shell_with_capture(
         method = env.exec
         result = await maybe_await(method(command, exec_options))
         tail_output = "".join(output_chunks)
-        truncation = truncate_tail(tail_output)
+        truncation = truncate_tail(tail_output, {"maxBytes": max_capture_bytes})
         if truncation["truncated"] and writer_queue is None:
             ensure_full_output(tail_output)
         if writer_queue is not None:
@@ -134,6 +138,7 @@ async def execute_shell_with_capture(
                         "cancelled": True,
                         "truncated": truncated,
                         "fullOutputPath": full_output_path,
+                        **({"captureSha256": captured_digest.hexdigest()} if options.get("captureDigest") else {}),
                     }
                 )
             error = result["error"]
@@ -151,6 +156,7 @@ async def execute_shell_with_capture(
                 "cancelled": cancelled,
                 "truncated": truncated,
                 "fullOutputPath": full_output_path,
+                **({"captureSha256": captured_digest.hexdigest()} if options.get("captureDigest") else {}),
             }
         )
     except BaseException as error:

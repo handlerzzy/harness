@@ -254,6 +254,32 @@ class Delegation:
                 observed[name] = digest
                 self.evidence[name] = digest
                 self.verified.pop(name, None)
+            if len(data) > 4096:
+                reference = uuid.uuid4().hex
+                task._evidence_refs[reference] = {
+                    "kind": "snapshot",
+                    "path": args["path"],
+                    "snapshot": snapshot,
+                    "owner": child_id,
+                    "sha256": digest,
+                    "size": len(data),
+                    "snapshot_version": snapshot.version,
+                }
+                details = {
+                    "evidence_ref": reference,
+                    "sha256": digest,
+                    "size": len(data),
+                    "snapshot_version": snapshot.version,
+                    "available": True,
+                    "truncated": True,
+                }
+                preview = data[:2048].decode("utf-8", errors="replace")
+                return {
+                    "content": [
+                        {"type": "text", "text": preview + "\n[Output truncated; " + json.dumps(details) + "]"}
+                    ],
+                    "details": details,
+                }
             return {"content": [{"type": "text", "text": data.decode("utf-8", errors="replace")}], "details": {}}
 
         tool = AgentTool(
@@ -295,6 +321,31 @@ class Delegation:
             send_parent,
             execution_mode="sequential",
         )
+
+        async def read_evidence(
+            _call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            if cfg.policy == "interactive" and "read" in cfg.approval_tools:
+                raise DockerError("child cannot request approval for read")
+            return await task._read_reference(args, child_id, signal)
+
+        evidence_tool = AgentTool(
+            "read_evidence",
+            "Read evidence",
+            "Read at most 4096 bytes of your authorized evidence.",
+            {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "length": {"type": "integer", "minimum": 1, "maximum": 4096},
+                },
+                "required": ["ref", "offset", "length"],
+                "additionalProperties": False,
+            },
+            read_evidence,
+            execution_mode="sequential",
+        )
         harness = AgentHarness(
             {
                 "env": task._env,
@@ -310,8 +361,8 @@ class Delegation:
                     "contextWindow": cfg.context_window,
                     "maxTokens": cfg.max_tokens,
                 },
-                "systemPrompt": "You are a read-only child investigator. Read only using read_snapshot. Return JSON with conclusion (string), evidence (list of paths read), and unresolved (list of strings).",
-                "tools": [tool, message_tool],
+                "systemPrompt": "You are a read-only child investigator. Read repository files using read_snapshot and use read_evidence for your authorized references. Return JSON with conclusion (string), evidence (list of paths read), and unresolved (list of strings).",
+                "tools": [tool, message_tool, evidence_tool],
             }
         )
         harness.subscribe(
@@ -403,12 +454,33 @@ class Delegation:
                 }
             saved = False
             try:
-                task._save_child_report(report)
+                reference = task._save_child_report(report)
                 saved = True
+                if len(self.result_message(report).encode()) > 4096:
+                    report = {
+                        "child_id": child_id,
+                        "snapshot_version": snapshot.version,
+                        "stopReason": report["stopReason"],
+                        "preview": json.dumps(report, ensure_ascii=True)
+                        .replace(cfg.api_key, "[redacted]")
+                        .encode()[:2048]
+                        .decode("ascii"),
+                        "truncated": True,
+                        **reference,
+                    }
             except Exception as exc:
                 task._child_reports_error = str(exc).replace(cfg.api_key, "[redacted]")
                 report["stopReason"] = "error"
                 report.setdefault("unresolved", []).append("child report was not saved: " + task._child_reports_error)
+                if len(self.result_message(report).encode()) > 4096:
+                    report = {
+                        "child_id": child_id,
+                        "snapshot_version": snapshot.version,
+                        "stopReason": "error",
+                        "truncated": True,
+                        "available": False,
+                        "unresolved": ["child report was not saved"],
+                    }
             self.results.append(report)
             self._event(
                 "child_completed",

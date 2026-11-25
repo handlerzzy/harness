@@ -426,7 +426,7 @@ async def test_concurrent_child_requests_share_attempt_budget(tmp_path: Path, li
                 context_window=8192,
                 max_tokens=256,
                 max_model_attempts=5 if limit == "attempts" else 40,
-                token_budget=200_000 if limit == "attempts" else 15_000,
+                token_budget=200_000 if limit == "attempts" else 18_000,
                 http_client=client,
             )
         )

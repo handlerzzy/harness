@@ -69,7 +69,7 @@ async def test_delegate_returns_before_child_completes_and_uses_fresh_context(tm
     assert result.reason == "completed", result.error
     child = next(r for r in requests if "read-only child" in r["messages"][0].get("content", ""))
     assert "Parent-only secret goal" not in json.dumps(child)
-    assert [tool["function"]["name"] for tool in child["tools"]] == ["read_snapshot", "send_parent"]
+    assert [tool["function"]["name"] for tool in child["tools"]] == ["read_snapshot", "send_parent", "read_evidence"]
     kinds = [event["type"] for event in events]
     assert kinds.index("child_started") < kinds.index("child_completed")
     assert any(e.get("toolName") == "delegate" and e.get("type") == "tool_execution_end" for e in events)

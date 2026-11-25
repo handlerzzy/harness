@@ -245,6 +245,8 @@ async def run_docker(
 
 
 class DockerTaskEnv:
+    task_capture_digest = True
+    task_preview_bytes = 4096
     cwd = "/workspace"
 
     def __init__(
