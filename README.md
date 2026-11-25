@@ -88,7 +88,9 @@ aster-task --repository /path/to/repo --output /path/to/task-results \
 
 Python 应用可向 `TaskConfig` 传入 `policy="interactive"` 和异步 `approval_handler`；处理函数接收包含任务、运行、工具调用 ID 与实际参数的字典，只能返回 `True` 批准该次调用。工具审批不改变容器隔离和资源限制。
 
-主 Agent 可用 `delegate` 发起一个后台只读调查：启动结果包含子运行 ID 和快照版本，`child_started`、`child_start_failed`、`child_completed` 事件区分启动和最终结局。子 Agent 使用独立 Session，只能用 `read_snapshot` 读取快照中的相对路径；结果包含结论、已读证据、未解决问题及终止原因。快照在工具顺序执行的安全边界创建，包含任务副本中的未提交和未跟踪文件；创建时若发现其他容器进程则拒绝。主工具以无特权 UID 1000 运行；归档存于只有内部快照操作可访问的容器 `/snapshots` 限额空间，子读取还会验证内容摘要。快照生成时的临时文件计入工作区限额，最终归档计入 `TaskConfig.snapshot_bytes`（默认 64 MiB）；空间不足时调查启动失败。
+主 Agent 可用 `delegate` 发起最多两个并行的后台只读调查；同时活动的子任务共享同一快照，容量在清理完成前保持占用。启动结果包含任务、Agent、父 Agent、运行 ID 和快照版本，`child_started`、`child_start_failed`、`child_completed` 事件区分启动和最终结局。子 Agent 使用独立 Session，只能用 `read_snapshot` 读取快照中的相对路径，并可用 `send_parent` 向父 Agent 发消息；结果包含结论、已读证据、未解决问题及终止原因。快照在工具顺序执行的安全边界创建，包含任务副本中的未提交和未跟踪文件；创建时若发现其他容器进程则拒绝。主工具以无特权 UID 1000 运行；归档存于只有内部快照操作可访问的容器 `/snapshots` 限额空间，子读取还会验证内容摘要。快照生成时的临时文件计入工作区限额，最终归档计入 `TaskConfig.snapshot_bytes`（默认 64 MiB）；空间不足时调查启动失败。
+
+主 Agent 可用 `send_child` 向指定子 Agent 发送消息，并用 `wait_child` 等待新的消息或完成通知；超时返回 `timeout`，不是子任务完成。Python 调用方可以在收到 `child_waiting` 事件后调用 `task.cancel_wait()`，取消当前等待而不停止子任务；`task.cancel()` 则停止整个任务。脚本回放使用 `main`、`child-1`、`child-2` 等启动顺序身份及各自的请求序号，实际 Agent 与运行 ID 记录在事件中。
 
 子调查完成后，主 Agent 的写入、编辑及任意 Shell 操作会保守地要求先以 `verify_evidence` 读取每个子 Agent 实际读取过的路径。该工具返回当前文件内容，或明确标记文件不存在或不是普通文件；实际写入前会再次核对当前状态。任何写操作后都须重新验证，避免推测 Shell 命令的影响范围。`verify_evidence` 遵守配置的 read 审批策略。父子请求、重试、压缩和 Session 存储共享任务预算；取消会停止子工作并等待清理。子结果在限制内保存到 `child-results.jsonl`，保存失败通过任务结果和子完成事件明确报告。子结果作为不可信证据，不能替代审批或独立验收。
 

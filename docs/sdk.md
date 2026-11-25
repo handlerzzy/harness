@@ -662,7 +662,8 @@ unsubscribe = task.subscribe(lambda event: print(event['type'], event['task_id']
 result = await task.result()
 unsubscribe()
 print(result.reason, result.workspace, result.trace, result.error)
-# During a run, await task.cancel() to stop it.
+# During a run, task.cancel_wait() cancels a pending child wait only.
+# Await task.cancel() to stop the entire task.
 ```
 
 The source is copied, excluding its root `.git`; storage must be outside the
@@ -677,7 +678,11 @@ Defaults are two CPUs, 2 GiB memory, 128 processes, a 64 MiB workspace tmpfs,
 a 64 MiB reserved snapshot tmpfs, 2 MiB per-command transfer/output limit and a
 60-second command limit. These can be configured on `TaskConfig`. The temporary
 filesystem is also charged against container memory. Snapshot delegation and
-snapshot lifecycle are not part of this interface. Exports are limited by the
+snapshot lifecycle are coordinated internally. Up to two overlapping child
+investigations share a read-only snapshot. The parent can send messages to a
+specific child and wait for child messages or completion notices; a wait timeout
+or `cancel_wait()` does not stop child work. Events identify each child and run.
+Exports are limited by the
 workspace limit plus bounded tar metadata overhead. The container root is
 read-only, networking is disabled and no host repository or Docker socket is
 mounted. Required cgroup settings are checked inside the container. Docker or

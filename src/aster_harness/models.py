@@ -21,10 +21,16 @@ class Models:
         temperature: float | None = None,
         timeout_ms: float = 60_000,
         task_budget: Any = None,
+        task_agent: str | None = None,
     ) -> None:
         self._api_key = api_key
         self._http_client = http_client
-        self._defaults = {"temperature": temperature, "timeoutMs": timeout_ms, "taskBudget": task_budget}
+        self._defaults = {
+            "temperature": temperature,
+            "timeoutMs": timeout_ms,
+            "taskBudget": task_budget,
+            "taskAgent": task_agent,
+        }
 
     def stream_simple(
         self,

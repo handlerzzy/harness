@@ -177,6 +177,7 @@ def stream_chat_completions(
             json=payload,
             headers=headers,
             timeout=options.get("timeoutMs", 60_000) / 1000,
+            extensions={"aster_agent": options["taskAgent"]} if options.get("taskAgent") else None,
         ) as response:
             # A known permanent status stays permanent even if reading its
             # error body subsequently times out or disconnects.

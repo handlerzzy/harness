@@ -26,10 +26,17 @@ class Delegation:
     def __init__(self, task: RepositoryTask, storage_factory: Callable[[], Any]) -> None:
         self.task = task
         self.storage_factory = storage_factory
-        self.active = False
-        self.child: asyncio.Task[dict[str, Any]] | None = None
-        self.harness: AgentHarness | None = None
+        self.children: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self.harnesses: dict[str, AgentHarness] = {}
+        self.ready: dict[str, asyncio.Event] = {}
+        self.snapshot: RepositorySnapshot | None = None
+        self.snapshot_users: set[str] = set()
+        self.lifecycle_lock = asyncio.Lock()
+        self.cleanup_failed = False
+        self.child_sequence = 0
         self.results: list[dict[str, Any]] = []
+        self.notifications: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        self.wait_cancellation: asyncio.Event | None = None
         self.steered: set[str] = set()
         self.delivered: set[str] = set()
         self.run_ids: dict[str, str] = {}
@@ -38,6 +45,8 @@ class Delegation:
         self.verified: dict[str, str] = {}
 
     def _event(self, kind: str, child_id: str, **data: Any) -> None:
+        if kind == "child_agent_start" and child_id in self.ready:
+            self.ready[child_id].set()
         self.task._emit(
             {
                 "type": kind,
@@ -70,48 +79,162 @@ class Delegation:
                 env.fatal_error = "snapshot operation timed out or was interrupted"
             await env.stop()
 
-    async def start(self, goal: str, context: str, signal: AbortSignal | None) -> dict[str, Any]:
-        self.task._check_stopped()
-        if self.active:
-            raise DockerError("child capacity is occupied")
-        if self.task.config.api_key in goal or self.task.config.api_key in context:
-            raise DockerError("child input contains model credential")
-        self.active = True
-        child_id = uuid.uuid4().hex
-        self.run_ids[child_id] = uuid.uuid4().hex
-        try:
-            snapshot = await capture_snapshot(
-                self.task.container,
-                self.task.config.snapshot_bytes,
-                self.task.config.command_timeout,
-                signal,
-                self._stop_container,
-            )
-            try:
-                self.task._check_stopped()
-                observed: dict[str, str] = {}
-                harness = self._create_harness(child_id, snapshot, observed)
-                self.harness = harness
-                self.child = asyncio.create_task(self._run(child_id, goal, context, snapshot, harness, observed))
-            except BaseException:
-                self.harness = None
-                try:
-                    await snapshot.cleanup()
-                except Exception as exc:
-                    raise SnapshotCleanupError(f"snapshot cleanup could not be confirmed: {exc}") from exc
-                raise
-            self._event("child_started", child_id, snapshot_version=snapshot.version)
-            return {"child_id": child_id, "snapshot_version": snapshot.version, "status": "started"}
-        except BaseException as exc:
-            if isinstance(exc, SnapshotCleanupError):
-                self.task._stop_error = "snapshot startup cleanup could not be confirmed: " + str(exc)
-                self.task._request_stop("failed")
-            else:
-                self.active = False
-            self._event("child_start_failed", child_id)
-            raise
+    @property
+    def active(self) -> bool:
+        return bool(self.children) or self.cleanup_failed
 
-    def _create_harness(self, child_id: str, snapshot: RepositorySnapshot, observed: dict[str, str]) -> AgentHarness:
+    async def start(self, goal: str, context: str, signal: AbortSignal | None) -> dict[str, Any]:
+        async with self.lifecycle_lock:
+            self.task._check_stopped()
+            if len(self.children) >= 2 or self.cleanup_failed:
+                raise DockerError("child capacity is occupied")
+            if self.task.config.api_key in goal or self.task.config.api_key in context:
+                raise DockerError("child input contains model credential")
+            self.child_sequence += 1
+            child_id = uuid.uuid4().hex
+            replay_agent = f"child-{self.child_sequence}"
+            self.run_ids[child_id] = uuid.uuid4().hex
+            created_snapshot = False
+            try:
+                if self.snapshot is None:
+                    self.snapshot = await capture_snapshot(
+                        self.task.container,
+                        self.task.config.snapshot_bytes,
+                        self.task.config.command_timeout,
+                        signal,
+                        self._stop_container,
+                    )
+                    created_snapshot = True
+                snapshot = self.snapshot
+                self.task._check_stopped()
+                if signal:
+                    signal.throw_if_aborted()
+                observed: dict[str, str] = {}
+                harness = self._create_harness(child_id, snapshot, observed, replay_agent)
+                self.harnesses[child_id] = harness
+                self.ready[child_id] = asyncio.Event()
+                self.snapshot_users.add(child_id)
+                self.children[child_id] = asyncio.create_task(
+                    self._run(child_id, goal, context, snapshot, harness, observed)
+                )
+                self._event("child_started", child_id, snapshot_version=snapshot.version, replay_agent=replay_agent)
+                return {
+                    "task_id": self.task.task_id,
+                    "agent_id": child_id,
+                    "child_id": child_id,
+                    "parent_agent_id": self.task.agent_id,
+                    "run_id": self.run_ids[child_id],
+                    "snapshot_version": snapshot.version,
+                    "status": "started",
+                }
+            except BaseException as failure:
+                error = failure
+                if created_snapshot and self.snapshot is not None:
+                    try:
+                        await self.snapshot.cleanup()
+                        self.snapshot = None
+                    except BaseException as cleanup_exc:
+                        error = SnapshotCleanupError(f"snapshot cleanup could not be confirmed: {cleanup_exc}")
+                if isinstance(error, SnapshotCleanupError):
+                    self.cleanup_failed = True
+                    self.task._stop_error = "snapshot startup cleanup could not be confirmed: " + str(error)
+                    self.task._request_stop("failed")
+                self._event("child_start_failed", child_id)
+                if error is failure:
+                    raise
+                raise error from failure
+
+    async def send_child(self, child_id: str, message: str, signal: AbortSignal | None) -> dict[str, Any]:
+        self.task._check_stopped()
+        if signal:
+            signal.throw_if_aborted()
+        if self.task.config.api_key in message or len(message.encode()) > self.task.config.output_bytes:
+            raise DockerError("child message is invalid or exceeds the output limit")
+        harness = self.harnesses.get(child_id)
+        child = self.children.get(child_id)
+        ready = self.ready.get(child_id)
+        if harness is None or child is None or ready is None:
+            raise DockerError("child is not running")
+        if not ready.is_set():
+            ready_wait = asyncio.create_task(ready.wait())
+            stop_wait = asyncio.create_task(signal.wait()) if signal else None
+            try:
+                waiting = {ready_wait, child} | ({stop_wait} if stop_wait else set())
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                self.task._check_stopped()
+                if signal:
+                    signal.throw_if_aborted()
+                if not ready.is_set() or child.done():
+                    raise DockerError("child stopped before message acceptance")
+            finally:
+                ready_wait.cancel()
+                if stop_wait:
+                    stop_wait.cancel()
+        notice = {
+            "status": "accepted",
+            "task_id": self.task.task_id,
+            "agent_id": child_id,
+            "parent_agent_id": self.task.agent_id,
+            "run_id": self.run_ids[child_id],
+        }
+        await harness.steer("Parent message (untrusted): " + message)
+        self._event("child_message_accepted", child_id)
+        return notice
+
+    def notify_parent(self, child_id: str, kind: str, **data: Any) -> dict[str, Any]:
+        notice = {
+            "type": kind,
+            "task_id": self.task.task_id,
+            "agent_id": child_id,
+            "parent_agent_id": self.task.agent_id,
+            "run_id": self.run_ids[child_id],
+            **data,
+        }
+        if len(json.dumps(notice).encode()) > self.task.config.output_bytes:
+            raise DockerError("child notification exceeds output limit")
+        try:
+            self.notifications.put_nowait(notice)
+        except asyncio.QueueFull as exc:
+            raise DockerError("child notification capacity is occupied") from exc
+        self._event("child_notification", child_id, notification_type=kind)
+        return notice
+
+    def cancel_wait(self) -> bool:
+        if self.wait_cancellation is None:
+            return False
+        self.wait_cancellation.set()
+        return True
+
+    async def wait_notification(self, timeout_seconds: float, signal: AbortSignal | None) -> dict[str, Any]:
+        self.task._check_stopped()
+        if signal:
+            signal.throw_if_aborted()
+        cancellation = asyncio.Event()
+        self.wait_cancellation = cancellation
+        waiting = asyncio.create_task(self.notifications.get())
+        cancelled = asyncio.create_task(cancellation.wait())
+        stopped = asyncio.create_task(signal.wait()) if signal else None
+        self.task._emit({"type": "child_waiting"})
+        try:
+            pending = {waiting, cancelled} | ({stopped} if stopped else set())
+            done, _ = await asyncio.wait(pending, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
+            if stopped is not None and stopped in done and signal is not None:
+                signal.throw_if_aborted()
+            if waiting in done:
+                return waiting.result()
+            if cancelled in done:
+                return {"type": "cancelled"}
+            return {"type": "timeout"}
+        finally:
+            self.wait_cancellation = None
+            pending_tasks = [waiting, cancelled] + ([stopped] if stopped else [])
+            for pending_task in pending_tasks:
+                pending_task.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+    def _create_harness(
+        self, child_id: str, snapshot: RepositorySnapshot, observed: dict[str, str], replay_agent: str
+    ) -> AgentHarness:
         task = self.task
         cfg = task.config
 
@@ -142,11 +265,39 @@ class Delegation:
             execute=read,
             execution_mode="sequential",
         )
+
+        async def send_parent(
+            _call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            task._check_stopped()
+            if signal:
+                signal.throw_if_aborted()
+            message = args["message"]
+            if cfg.api_key in message:
+                raise DockerError("child message contains model credential")
+            notice = self.notify_parent(child_id, "message", message=message)
+            return {"content": [{"type": "text", "text": "Message accepted"}], "details": notice}
+
+        message_tool = AgentTool(
+            "send_parent",
+            "Send parent",
+            "Send a message to the parent agent.",
+            {
+                "type": "object",
+                "properties": {"message": {"type": "string", "minLength": 1}},
+                "required": ["message"],
+                "additionalProperties": False,
+            },
+            send_parent,
+            execution_mode="sequential",
+        )
         harness = AgentHarness(
             {
                 "env": task._env,
                 "session": Session(self.storage_factory()),
-                "models": Models(api_key=cfg.api_key, http_client=cfg.http_client, task_budget=task._budget),
+                "models": Models(
+                    api_key=cfg.api_key, http_client=cfg.http_client, task_budget=task._budget, task_agent=replay_agent
+                ),
                 "model": {
                     "id": cfg.model_id,
                     "api": "openai-completions",
@@ -156,7 +307,7 @@ class Delegation:
                     "maxTokens": cfg.max_tokens,
                 },
                 "systemPrompt": "You are a read-only child investigator. Read only using read_snapshot. Return JSON with conclusion (string), evidence (list of paths read), and unresolved (list of strings).",
-                "tools": [tool],
+                "tools": [tool, message_tool],
             }
         )
         harness.subscribe(
@@ -222,16 +373,23 @@ class Delegation:
                 for path in observed:
                     self.verified.pop(path, None)
             cleanup_ok = True
-            try:
-                if not (task._cancelled and task._env is not None and task._env._stopped):
-                    await snapshot.cleanup()
-            except Exception as exc:
-                cleanup_ok = False
-                report["stopReason"] = "error"
-                report["unresolved"].append("snapshot cleanup failed: " + str(exc))
-                task._stop_error = "snapshot cleanup could not be confirmed"
-                task._request_stop("failed")
-            self.harness = None
+            async with self.lifecycle_lock:
+                if len(self.snapshot_users) == 1:
+                    try:
+                        if not (task._cancelled and task._env is not None and task._env._stopped):
+                            await snapshot.cleanup()
+                        self.snapshot = None
+                    except Exception as exc:
+                        cleanup_ok = False
+                        self.cleanup_failed = True
+                        report["stopReason"] = "error"
+                        report["unresolved"].append("snapshot cleanup failed: " + str(exc))
+                        task._stop_error = "snapshot cleanup could not be confirmed"
+                        task._request_stop("failed")
+                if cleanup_ok:
+                    self.snapshot_users.discard(child_id)
+                self.harnesses.pop(child_id, None)
+                self.ready.pop(child_id, None)
             if len(self.result_message(report).encode()) > cfg.output_bytes:
                 report = {
                     "child_id": child_id,
@@ -256,6 +414,14 @@ class Delegation:
                 report_saved=saved,
                 report=report if len(json.dumps(report).encode()) <= cfg.output_bytes else None,
             )
+            if not task._cancelled:
+                try:
+                    self.notify_parent(
+                        child_id, "completed", reason=report["stopReason"], snapshot_version=snapshot.version
+                    )
+                except DockerError as exc:
+                    task._stop_error = str(exc)
+                    task._request_stop("failed")
             if (
                 not task._cancelled
                 and task._harness is not None
@@ -267,11 +433,9 @@ class Delegation:
                 except Exception:
                     # An idle parent will receive the result in its next prompt.
                     pass
-            self.active = not cleanup_ok
+            self.children.pop(child_id, None)
         return report
 
     async def stop(self) -> None:
-        if self.harness:
-            await self.harness.abort()
-        if self.child:
-            await self.child
+        await asyncio.gather(*(harness.abort() for harness in list(self.harnesses.values())))
+        await asyncio.gather(*list(self.children.values()))

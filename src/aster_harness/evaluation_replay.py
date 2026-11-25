@@ -30,21 +30,30 @@ class Replay:
     """Match each call to one agent's explicitly numbered script."""
 
     def __init__(self, agent: str, calls: list[ReplayCall]) -> None:
-        if not agent or any(call.agent != agent or call.ordinal != i for i, call in enumerate(calls, 1)):
-            raise ValueError("replay calls must match the agent and consecutive ordinals")
-        if any(call.action not in {"response", "interrupt", "exception", "wait"} for call in calls):
-            raise ValueError("unknown replay action")
-        self.calls = tuple(calls)
-        self.index = 0
+        if not agent:
+            raise ValueError("default agent is required")
+        self.agent = agent
+        self.calls: dict[str, list[ReplayCall]] = {}
+        for call in calls:
+            group = self.calls.setdefault(call.agent, [])
+            if not call.agent or call.ordinal != len(group) + 1:
+                raise ValueError("replay calls must have consecutive ordinals per agent")
+            if call.action not in {"response", "interrupt", "exception", "wait"}:
+                raise ValueError("unknown replay action")
+            group.append(call)
+        self.indices = {name: 0 for name in self.calls}
         self.extra = False
 
     def transport(self) -> httpx.AsyncBaseTransport:
         async def respond(request: httpx.Request) -> httpx.Response:
-            if self.index >= len(self.calls):
+            agent = request.extensions.get("aster_agent", self.agent)
+            calls = self.calls.get(agent, [])
+            index = self.indices.get(agent, 0)
+            if index >= len(calls):
                 self.extra = True
-                raise ValueError("unexpected replay call")
-            call = self.calls[self.index]
-            self.index += 1
+                raise ValueError(f"unexpected replay call for {agent}")
+            call = calls[index]
+            self.indices[agent] = index + 1
             if call.action == "exception":
                 raise httpx.ConnectError("scripted connection failure", request=request)
             if call.action == "wait":
@@ -58,5 +67,6 @@ class Replay:
     def assert_complete(self) -> None:
         if self.extra:
             raise ValueError("unexpected replay call")
-        if self.index != len(self.calls):
-            raise ValueError(f"missing replay calls: {len(self.calls) - self.index}")
+        missing = sum(len(calls) - self.indices[agent] for agent, calls in self.calls.items())
+        if missing:
+            raise ValueError(f"missing replay calls: {missing}")

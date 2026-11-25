@@ -117,10 +117,17 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             "child_started",
             "child_start_failed",
             "child_completed",
+            "child_message_accepted",
+            "child_notification",
             "child_tool_execution_start",
             "child_tool_execution_end",
         }:
-            print(f"{kind} {event.get('child_id', '')} {event.get('reason', '')}".rstrip(), file=sys.stderr, flush=True)
+            print(
+                f"{kind} agent={event.get('agent_id', '')} parent={event.get('parent_agent_id', '')} "
+                f"run={event.get('run_id', '')} {event.get('reason') or event.get('notification_type') or ''}".rstrip(),
+                file=sys.stderr,
+                flush=True,
+            )
         if kind in {"task_start", "task_end", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end"}:
             name = str(event.get("toolName") or "").replace(api_key, "[redacted]")
             print(f"{kind} {name}".rstrip(), file=sys.stderr, flush=True)

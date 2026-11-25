@@ -86,3 +86,25 @@ async def test_replay_drives_repository_task_through_http(tmp_path) -> None:
     assert result.patch is not None and result.patch.stat().st_size > 0
     assert result.workspace is not None and (result.workspace / "value.txt").read_text() == "after\n"
     assert (source / "value.txt").read_text() == "before\n"
+
+
+async def test_replay_routes_interleaved_calls_by_agent_identity() -> None:
+    replay = Replay(
+        "main",
+        [
+            ReplayCall("main", 1, "response", b"main"),
+            ReplayCall("child-1", 1, "response", b"one-first"),
+            ReplayCall("child-1", 2, "response", b"one-second"),
+            ReplayCall("child-2", 1, "response", b"two-first"),
+        ],
+    )
+    async with httpx.AsyncClient(transport=replay.transport()) as client:
+        for identity, expected in [
+            ("child-2", b"two-first"),
+            ("child-1", b"one-first"),
+            ("main", b"main"),
+            ("child-1", b"one-second"),
+        ]:
+            response = await client.post("https://example.invalid", extensions={"aster_agent": identity})
+            assert response.content == expected
+    replay.assert_complete()

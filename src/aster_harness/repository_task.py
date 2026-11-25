@@ -339,6 +339,8 @@ class RepositoryTask:
                     "budget",
                     "snapshot_version",
                     "child_id",
+                    "replay_agent",
+                    "notification_type",
                 )
             }
             data = (json.dumps(_redact(record, self.config.api_key), ensure_ascii=True) + "\n").encode()
@@ -389,6 +391,10 @@ class RepositoryTask:
                 if self._prompt_task is not None:
                     self._prompt_task.cancel()
                 self._runner.cancel()
+
+    def cancel_wait(self) -> bool:
+        """Cancel a pending child-notification wait without stopping the task."""
+        return self._delegation.cancel_wait()
 
     async def cancel(self) -> None:
         self._request_stop("cancelled")
@@ -556,6 +562,18 @@ class RepositoryTask:
             receipt = await self._delegation.start(args["goal"], args.get("context", ""), signal)
             return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
 
+        async def send_child(
+            _call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            receipt = await self._delegation.send_child(args["child_id"], args["message"], signal)
+            return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
+
+        async def wait_child(
+            _call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            notice = await self._delegation.wait_notification(args.get("timeout", 10), signal)
+            return {"content": [{"type": "text", "text": json.dumps(notice)}], "details": notice}
+
         async def verify(
             call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
         ) -> AgentToolResult:
@@ -589,6 +607,31 @@ class RepositoryTask:
                         "additionalProperties": False,
                     },
                     delegate,
+                    execution_mode="sequential",
+                ),
+                AgentTool(
+                    "send_child",
+                    "Send child",
+                    "Send a message to an active child agent.",
+                    {
+                        "type": "object",
+                        "properties": {"child_id": {"type": "string"}, "message": {"type": "string", "minLength": 1}},
+                        "required": ["child_id", "message"],
+                        "additionalProperties": False,
+                    },
+                    send_child,
+                    execution_mode="sequential",
+                ),
+                AgentTool(
+                    "wait_child",
+                    "Wait for child",
+                    "Wait for a new child message or completion notification.",
+                    {
+                        "type": "object",
+                        "properties": {"timeout": {"type": "number", "minimum": 0, "maximum": 30}},
+                        "additionalProperties": False,
+                    },
+                    wait_child,
                     execution_mode="sequential",
                 ),
                 AgentTool(
@@ -758,7 +801,12 @@ class RepositoryTask:
                     {
                         "env": env,
                         "session": Session(session_storage),
-                        "models": Models(api_key=cfg.api_key, http_client=cfg.http_client, task_budget=self._budget),
+                        "models": Models(
+                            api_key=cfg.api_key,
+                            http_client=cfg.http_client,
+                            task_budget=self._budget,
+                            task_agent="main",
+                        ),
                         "model": {
                             "id": cfg.model_id,
                             "api": "openai-completions",
@@ -787,14 +835,11 @@ class RepositoryTask:
                 harness.subscribe(self._emit)
                 self._prompt_task = asyncio.create_task(harness.prompt(cfg.goal))
                 reply = await asyncio.shield(self._prompt_task)
-                while reply.get("stopReason") == "stop" and (
-                    self._delegation.child is not None or self._delegation.results
-                ):
-                    child = self._delegation.child
-                    if child is not None:
-                        await asyncio.shield(child)
-                        if self._delegation.child is child:
-                            self._delegation.child = None
+                while reply.get("stopReason") == "stop" and (self._delegation.children or self._delegation.results):
+                    if not self._delegation.results:
+                        await asyncio.wait(
+                            list(self._delegation.children.values()), return_when=asyncio.FIRST_COMPLETED
+                        )
                     if not self._delegation.results:
                         continue
                     report = self._delegation.results.pop(0)
