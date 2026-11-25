@@ -582,9 +582,9 @@ async def test_modified_capture_is_not_mislabeled_as_command_output(tmp_path: Pa
     assert "evidence_ref" not in event["result"]["details"]
 
 
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize(("changed", "invalid_utf8"), [(False, False), (True, False), (False, True)])
 async def test_file_evidence_tracks_the_preview_version_and_export(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool, invalid_utf8: bool
 ) -> None:
     from aster_harness._task_docker import DockerTaskEnv
 
@@ -593,8 +593,8 @@ async def test_file_evidence_tracks_the_preview_version_and_export(
         pytest.skip("TASK_DOCKER_IMAGE required")
     source = tmp_path / "source"
     source.mkdir()
-    (source / "large.txt").write_text("A" * 9000)
-    original_read = DockerTaskEnv.read_text_file
+    (source / "large.txt").write_bytes((b"\xff" if invalid_utf8 else b"A") * 9000)
+    original_read = DockerTaskEnv.read_binary_file
 
     async def read_and_change(env: DockerTaskEnv, path: str, signal=None):
         result = await original_read(env, path, signal)
@@ -602,7 +602,7 @@ async def test_file_evidence_tracks_the_preview_version_and_export(
             await env.write_file(path, "B" * 9000, signal)
         return result
 
-    monkeypatch.setattr(DockerTaskEnv, "read_text_file", read_and_change)
+    monkeypatch.setattr(DockerTaskEnv, "read_binary_file", read_and_change)
     events: list[dict] = []
     count = 0
 

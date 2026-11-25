@@ -28,8 +28,13 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
     async def read(
         _call_id: str, args: Any, signal: AbortSignal | None, _on_update: AgentToolUpdateCallback | None
     ) -> AgentToolResult:
-        text = get_or_throw(await env.read_text_file(args["path"], signal))
         preview_bytes = getattr(env, "task_preview_bytes", None)
+        if preview_bytes:
+            raw = get_or_throw(await env.read_binary_file(args["path"], signal))
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            raw = None
+            text = get_or_throw(await env.read_text_file(args["path"], signal))
         truncated = truncate_head(text, {"maxBytes": preview_bytes} if preview_bytes else None)
         if truncated["truncated"]:
             if preview_bytes and not truncated["content"]:
@@ -39,7 +44,7 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
                 truncated["content"] + f"\n\n[Output truncated. Full output: {path}]",
                 truncated=True,
                 fullOutputPath=path,
-                **({"captureSha256": hashlib.sha256(text.encode()).hexdigest()} if preview_bytes else {}),
+                **({"captureSha256": hashlib.sha256(raw).hexdigest()} if raw is not None else {}),
             )
         return _result(text)
 
