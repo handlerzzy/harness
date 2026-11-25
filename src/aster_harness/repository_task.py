@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import posixpath
 import re
 import stat
 import tarfile
@@ -267,6 +268,7 @@ class RepositoryTask:
         self._commands: dict[str, dict[str, Any]] = {}
         self._command_log_size = 0
         self._evidence_refs: dict[str, dict[str, Any]] = {}
+        self._evidence_failures: list[dict[str, Any]] = []
         self._evidence_read_bytes = 0
         self._runner = asyncio.create_task(self._run())
 
@@ -753,7 +755,8 @@ class RepositoryTask:
             }
             evidence = {"evidence_ref": reference, "sha256": digest, "size": len(data), "available": True}
         except Exception:
-            evidence = {"available": False, "reason": "evidence could not be retained or read"}
+            evidence = {"available": False, "reason": "evidence could not be retained or did not match the preview"}
+            self._evidence_failures.append({"kind": "workspace", "owner": self.agent_id, **evidence})
         content = result.get("content", [])
         for item in content:
             if item.get("type") == "text":
@@ -820,7 +823,7 @@ class RepositoryTask:
         }
         return {"content": [{"type": "text", "text": content}], "details": details}
 
-    def _retained_evidence_available(self, ref: dict[str, Any], logs: list[Path]) -> bool:
+    def _retained_evidence_available(self, ref: dict[str, Any], logs: list[Path], workspace: Path | None) -> bool:
         if ref["kind"] == "report":
             if self._child_reports is None:
                 return False
@@ -830,7 +833,16 @@ class RepositoryTask:
             path = next((log for log in logs if log.name == Path(ref["path"]).name), None)
             offset = 0
             if path is None:
-                return False
+                name = posixpath.normpath(str(ref["path"]))
+                if workspace is None or not name.startswith("/workspace/"):
+                    return False
+                try:
+                    root = workspace.resolve(strict=True)
+                    path = (root / name.removeprefix("/workspace/")).resolve(strict=True)
+                    if not path.is_relative_to(root):
+                        return False
+                except (OSError, RuntimeError):
+                    return False
         else:
             return False
         try:
@@ -1234,7 +1246,8 @@ class RepositoryTask:
             resources_released=reason != "cleanup_error",
             child_reports=self._child_reports,
             child_reports_error=self._child_reports_error,
-            evidence=tuple(
+            evidence=tuple(self._evidence_failures)
+            + tuple(
                 {
                     "evidence_ref": key,
                     "kind": value["kind"],
@@ -1243,7 +1256,7 @@ class RepositoryTask:
                     "owner": value["owner"],
                     "snapshot_version": value.get("snapshot_version"),
                     "available": False,
-                    "artifact_available": self._retained_evidence_available(value, logs),
+                    "artifact_available": self._retained_evidence_available(value, logs, exported),
                     "reason": "reference reads are unavailable after task cleanup",
                 }
                 for key, value in self._evidence_refs.items()

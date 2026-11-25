@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from typing import Any
 
 from .abort import AbortSignal
@@ -38,6 +39,7 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
                 truncated["content"] + f"\n\n[Output truncated. Full output: {path}]",
                 truncated=True,
                 fullOutputPath=path,
+                **({"captureSha256": hashlib.sha256(text.encode()).hexdigest()} if preview_bytes else {}),
             )
         return _result(text)
 

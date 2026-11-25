@@ -580,3 +580,70 @@ async def test_modified_capture_is_not_mislabeled_as_command_output(tmp_path: Pa
     assert not event["isError"]
     assert event["result"]["details"]["available"] is False
     assert "evidence_ref" not in event["result"]["details"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_file_evidence_tracks_the_preview_version_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    from aster_harness._task_docker import DockerTaskEnv
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "large.txt").write_text("A" * 9000)
+    original_read = DockerTaskEnv.read_text_file
+
+    async def read_and_change(env: DockerTaskEnv, path: str, signal=None):
+        result = await original_read(env, path, signal)
+        if changed and path == "large.txt":
+            await env.write_file(path, "B" * 9000, signal)
+        return result
+
+    monkeypatch.setattr(DockerTaskEnv, "read_text_file", read_and_change)
+    events: list[dict] = []
+    count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        if count != 1:
+            return httpx.Response(200, content=sse(chunk("done", finish="stop")))
+        return httpx.Response(
+            200,
+            content=sse(
+                tool_chunk(
+                    call(0, json.dumps({"path": "large.txt"}), call_id="read-file", name="read"), finish="tool_calls"
+                )
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="Read file",
+                api_key="test-secret-key",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=8192,
+                max_tokens=256,
+                http_client=client,
+            )
+        )
+        task.subscribe(events.append)
+        result = await asyncio.wait_for(task.result(), 30)
+    assert result.reason == "completed", result.error
+    event = next(e for e in events if e.get("type") == "tool_execution_end" and e.get("toolCallId") == "read-file")
+    details = event["result"]["details"]
+    if changed:
+        assert details["available"] is False and "evidence_ref" not in details
+        assert any(not item["available"] and item.get("reason") for item in result.evidence)
+    else:
+        assert details["available"] is True
+        ref = next(e for e in result.evidence if e["evidence_ref"] == details["evidence_ref"])
+        assert ref["artifact_available"] is True
