@@ -666,3 +666,288 @@ async def test_replay_matches_interleaved_children_by_identity(tmp_path: Path, f
     expected = [first_completed, "child-1" if first_completed == "child-2" else "child-2"]
     assert [report["conclusion"] for report in reports] == expected
     assert [identities[report["child_id"]] for report in reports] == expected
+
+
+async def test_child_message_evidence_requires_verification_before_child_finishes(tmp_path: Path) -> None:
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "value.txt").write_text("before\n")
+    release = asyncio.Event()
+    child_requests = 0
+    parent_requests = 0
+    events: list[dict] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal child_requests, parent_requests
+        identity = request.extensions["aster_agent"]
+        if identity != "main":
+            child_requests += 1
+            if child_requests == 1:
+                name, args = "read_snapshot", {"path": "value.txt"}
+            elif child_requests == 2:
+                name, args = "send_parent", {"message": "value.txt contains before"}
+            else:
+                await release.wait()
+                return httpx.Response(
+                    200,
+                    content=sse(
+                        chunk(
+                            json.dumps({"conclusion": "done", "evidence": ["value.txt"], "unresolved": []}),
+                            finish="stop",
+                        )
+                    ),
+                )
+        else:
+            parent_requests += 1
+            if parent_requests == 1:
+                name, args = "delegate", {"goal": "inspect value.txt"}
+            elif parent_requests == 2:
+                name, args = "wait_child", {"timeout": 10}
+            elif parent_requests == 3:
+                name, args = "write", {"path": "value.txt", "content": "after\n"}
+            else:
+                return httpx.Response(200, content=sse(chunk("done", finish="stop")))
+        return httpx.Response(
+            200,
+            content=sse(
+                tool_chunk(call(0, json.dumps(args), call_id=f"{identity}-{name}", name=name), finish="tool_calls")
+            ),
+        )
+
+    def on_event(event: dict) -> None:
+        events.append(event)
+        if event.get("type") == "tool_execution_end" and event.get("toolCallId") == "main-write":
+            release.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="investigate",
+                api_key="test-secret-key",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=8192,
+                max_tokens=256,
+                http_client=client,
+            )
+        )
+        task.subscribe(on_event)
+        try:
+            result = await asyncio.wait_for(task.result(), 30)
+        finally:
+            release.set()
+    assert result.reason == "completed", result.error
+    write = next(
+        event
+        for event in events
+        if event.get("type") == "tool_execution_end" and event.get("toolCallId") == "main-write"
+    )
+    assert write["isError"]
+    assert result.workspace and (result.workspace / "value.txt").read_text() == "before\n"
+
+
+async def test_child_initialization_and_failure_do_not_stop_other_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aster_harness._task_delegation as delegation
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    first_running = asyncio.Event()
+    release_first = asyncio.Event()
+    created = 0
+    parent_count = 0
+    events: list[dict] = []
+    original = delegation.AgentHarness
+
+    def make_harness(*args, **kwargs):
+        nonlocal created
+        created += 1
+        if created == 2:
+            raise RuntimeError("forced initialization failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(delegation, "AgentHarness", make_harness)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        identity = request.extensions["aster_agent"]
+        if identity == "child-1":
+            first_running.set()
+            await release_first.wait()
+            body = sse(
+                chunk(json.dumps({"conclusion": "first finished", "evidence": [], "unresolved": []}), finish="stop")
+            )
+        elif identity == "child-3":
+            body = sse(chunk("invalid report", finish="stop"))
+        else:
+            parent_count += 1
+            if parent_count <= 3:
+                if parent_count == 2:
+                    await first_running.wait()
+                body = sse(
+                    tool_chunk(
+                        call(
+                            0,
+                            json.dumps({"goal": f"investigate {parent_count}"}),
+                            call_id=f"d{parent_count}",
+                            name="delegate",
+                        ),
+                        finish="tool_calls",
+                    )
+                )
+            else:
+                body = sse(chunk("done", finish="stop"))
+        return httpx.Response(200, content=body)
+
+    identities: dict[str, str] = {}
+
+    def on_event(event: dict) -> None:
+        events.append(event)
+        if event.get("type") == "child_started":
+            identities[event["agent_id"]] = event["replay_agent"]
+        if event.get("type") == "child_completed" and identities.get(event["agent_id"]) == "child-3":
+            release_first.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="investigate",
+                api_key="test-secret-key",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=8192,
+                max_tokens=256,
+                http_client=client,
+            )
+        )
+        task.subscribe(on_event)
+        try:
+            result = await asyncio.wait_for(task.result(), 30)
+        finally:
+            release_first.set()
+    assert result.reason == "completed", result.error
+    assert result.resources_released is True
+    assert len([event for event in events if event.get("type") == "child_start_failed"]) == 1
+    starts = [event for event in events if event.get("type") == "child_started"]
+    assert len(starts) == 2 and starts[0]["snapshot_version"] == starts[1]["snapshot_version"]
+    reports = {
+        identities[event["agent_id"]]: event["report"] for event in events if event.get("type") == "child_completed"
+    }
+    assert reports["child-1"]["stopReason"] == "completed"
+    assert reports["child-3"]["stopReason"] == "error"
+    assert reports["child-3"]["unresolved"]
+
+
+async def test_slot_is_not_reused_until_shared_snapshot_cleanup_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aster_harness._task_snapshot import RepositorySnapshot
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    started = [asyncio.Event(), asyncio.Event()]
+    first_completed = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    third_started = asyncio.Event()
+    events: list[dict] = []
+    identities: dict[str, str] = {}
+    parent_count = 0
+    original_cleanup = RepositorySnapshot.cleanup
+
+    async def delayed_cleanup(snapshot: RepositorySnapshot) -> None:
+        cleanup_entered.set()
+        await release_cleanup.wait()
+        await original_cleanup(snapshot)
+
+    monkeypatch.setattr(RepositorySnapshot, "cleanup", delayed_cleanup)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        identity = request.extensions["aster_agent"]
+        if identity != "main":
+            if identity in ("child-1", "child-2"):
+                started[int(identity[-1]) - 1].set()
+                await asyncio.gather(*(event.wait() for event in started))
+                if identity == "child-2":
+                    await first_completed.wait()
+            return httpx.Response(
+                200,
+                content=sse(
+                    chunk(json.dumps({"conclusion": identity, "evidence": [], "unresolved": []}), finish="stop")
+                ),
+            )
+        parent_count += 1
+        if parent_count <= 3:
+            if parent_count == 3:
+                await cleanup_entered.wait()
+            body = sse(
+                tool_chunk(
+                    call(
+                        0,
+                        json.dumps({"goal": f"investigate {parent_count}"}),
+                        call_id=f"d{parent_count}",
+                        name="delegate",
+                    ),
+                    finish="tool_calls",
+                )
+            )
+        else:
+            body = sse(chunk("done", finish="stop"))
+        return httpx.Response(200, content=body)
+
+    def on_event(event: dict) -> None:
+        events.append(event)
+        if event.get("type") == "child_started":
+            identities[event["agent_id"]] = event["replay_agent"]
+        if event.get("type") == "child_completed" and identities.get(event["agent_id"]) == "child-1":
+            first_completed.set()
+        if event.get("type") == "tool_execution_start" and event.get("toolCallId") == "d3":
+            third_started.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(
+            TaskConfig(
+                repository=source,
+                storage_dir=tmp_path / "out",
+                image=image,
+                goal="investigate",
+                api_key="test-secret-key",
+                base_url="https://example.invalid/v1",
+                model_id="test",
+                context_window=8192,
+                max_tokens=256,
+                http_client=client,
+            )
+        )
+        task.subscribe(on_event)
+        try:
+            await asyncio.wait_for(third_started.wait(), 10)
+            assert not any(
+                event.get("type") == "tool_execution_end" and event.get("toolCallId") == "d3" for event in events
+            )
+        finally:
+            release_cleanup.set()
+        result = await asyncio.wait_for(task.result(), 30)
+    assert result.reason == "completed", result.error
+    assert result.resources_released is True
+    assert any(event.get("type") == "child_started" and event.get("replay_agent") == "child-3" for event in events)
+    assert not next(
+        event for event in events if event.get("type") == "tool_execution_end" and event.get("toolCallId") == "d3"
+    )["isError"]

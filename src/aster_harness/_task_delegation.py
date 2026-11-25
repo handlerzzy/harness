@@ -249,7 +249,11 @@ class Delegation:
             name = posixpath.normpath(args["path"])
             data = await snapshot.read(args["path"], cfg.output_bytes, signal, self._stop_container)
             task._check_stopped()
-            observed[name] = hashlib.sha256(data).hexdigest()
+            digest = hashlib.sha256(data).hexdigest()
+            async with self.evidence_lock:
+                observed[name] = digest
+                self.evidence[name] = digest
+                self.verified.pop(name, None)
             return {"content": [{"type": "text", "text": data.decode("utf-8", errors="replace")}], "details": {}}
 
         tool = AgentTool(
