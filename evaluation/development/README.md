@@ -37,5 +37,7 @@ Keep a record of every trial, including failures. The overall experiment's
 200 CNY target is a spending goal, not a billing limit imposed by this runner.
 
 The independent acceptance adapter accepts declarative source AST comparisons
-only. Arbitrary executable validation rules are rejected; broader behavioral
-rules need a separate isolation design.
+only, and requires the complete file set to match the rule. Arbitrary executable
+validation rules are rejected; broader behavioral rules need a separate
+isolation design. This deliberately narrow contract can reject valid changes
+that introduce files or use a different implementation.

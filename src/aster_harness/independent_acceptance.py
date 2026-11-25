@@ -13,10 +13,23 @@ from pathlib import Path
 from typing import Literal
 
 _STATIC_CHECK = """\
-import ast, json, pathlib, sys
+import ast, json, os, pathlib, sys
 rules = json.loads(sys.argv[1])
 root = pathlib.Path('/work').resolve()
 try:
+    allowed = set(rules['python_ast'])
+    found = set()
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs:
+            if (pathlib.Path(directory) / name).is_symlink():
+                sys.exit(1)
+        for name in files:
+            path = pathlib.Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                sys.exit(1)
+            found.add(path.relative_to(root).as_posix())
+    if found != allowed:
+        sys.exit(1)
     for name, expected in rules['python_ast'].items():
         path = (root / name).resolve(strict=True)
         if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size > 1048576:

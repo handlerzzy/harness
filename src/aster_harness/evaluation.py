@@ -37,6 +37,68 @@ def _validate_output_location(repository: Path, storage: Path) -> None:
         raise ValueError("evaluation storage must be outside the original repository")
 
 
+def _limits(config: TaskConfig) -> dict[str, Any]:
+    return {
+        "image": config.image,
+        "policy": config.policy,
+        "cpus": config.cpus,
+        "memory_bytes": config.memory_bytes,
+        "pids": config.pids,
+        "workspace_bytes": config.workspace_bytes,
+        "snapshot_bytes": config.snapshot_bytes,
+        "task_timeout": config.task_timeout,
+        "max_model_attempts": config.max_model_attempts,
+        "token_budget": config.token_budget,
+        "context_window": config.context_window,
+        "max_tokens": config.max_tokens,
+    }
+
+
+def _prepare(source: Path, baseline: Path, rule: str, goal: str) -> tuple[str, str]:
+    shutil.copytree(source, baseline, symlinks=True)
+    return _versions(baseline, rule, goal)
+
+
+def _record_initial_failure(
+    config: TaskConfig,
+    mode: str,
+    task_name: str | None,
+    started: float,
+    reason: str,
+    error: str,
+    task_version: str | None = None,
+    code_version: str | None = None,
+) -> None:
+    destination = config.storage_dir / ("startup-" + uuid.uuid4().hex) / "evaluation.json"
+    destination.parent.mkdir(parents=True, exist_ok=False)
+    failure = _redact(
+        {
+            "mode": mode,
+            "task_name": task_name,
+            "task_version": task_version,
+            "code_version": code_version,
+            "execution": {"reason": reason, "error": error},
+            "ordinary_verification": "not_run",
+            "independent_acceptance": {"status": "not_run", "reason": reason},
+            "artifacts": {"patch": None, "patch_complete": False},
+            "model": {"id": config.model_id, "base_url": config.base_url},
+            "baseline_sha256": None,
+            "limits": _limits(config),
+            "budget": {
+                "attempts": 0,
+                "known_input_tokens": 0,
+                "known_output_tokens": 0,
+                "estimated_tokens": 0,
+                "unknown_attempts": 0,
+            },
+            "elapsed_seconds": time.monotonic() - started,
+            "estimated_cost": None,
+        },
+        config.api_key,
+    )
+    destination.write_text(json.dumps(failure, ensure_ascii=False, indent=2) + "\n")
+
+
 async def evaluate(
     config: TaskConfig,
     *,
@@ -56,32 +118,56 @@ async def evaluate(
     await asyncio.to_thread(_validate_output_location, config.repository, config.storage_dir)
     with tempfile.TemporaryDirectory(prefix="aster-evaluation-") as temporary:
         baseline = Path(temporary) / "baseline"
-        await asyncio.to_thread(shutil.copytree, config.repository, baseline, symlinks=True)
-        task_version, code_version = await asyncio.to_thread(_versions, baseline, rule, config.goal)
+        preparation = asyncio.create_task(asyncio.to_thread(_prepare, config.repository, baseline, rule, config.goal))
         try:
-            task = await start_task(dataclasses.replace(config, repository=baseline))
-        except Exception as exc:
-            destination = config.storage_dir / ("startup-" + uuid.uuid4().hex) / "evaluation.json"
-            destination.parent.mkdir(parents=True, exist_ok=False)
-            failure = _redact(
-                {
-                    "mode": mode,
-                    "task_name": task_name,
-                    "task_version": task_version,
-                    "code_version": code_version,
-                    "execution": {"reason": "startup_failed", "error": str(exc)},
-                    "ordinary_verification": "not_run",
-                    "independent_acceptance": {"status": "not_run", "reason": "startup_failed"},
-                    "artifacts": {"patch": None, "patch_complete": False},
-                    "model": {"id": config.model_id, "base_url": config.base_url},
-                    "elapsed_seconds": time.monotonic() - started,
-                    "estimated_cost": None,
-                },
-                config.api_key,
-            )
-            await asyncio.to_thread(destination.write_text, json.dumps(failure, ensure_ascii=False, indent=2) + "\n")
+            task_version, code_version = await asyncio.shield(preparation)
+        except asyncio.CancelledError:
+            try:
+                await preparation
+            except Exception:
+                pass
+            await asyncio.to_thread(_record_initial_failure, config, mode, task_name, started, "cancelled", "cancelled")
             raise
+        except Exception as exc:
+            await asyncio.to_thread(
+                _record_initial_failure, config, mode, task_name, started, "startup_failed", str(exc)
+            )
+            raise
+        launch = asyncio.create_task(start_task(dataclasses.replace(config, repository=baseline)))
         cancelled = False
+        try:
+            task = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            cancelled = True
+            try:
+                task = await launch
+            except Exception as exc:
+                await asyncio.to_thread(
+                    _record_initial_failure,
+                    config,
+                    mode,
+                    task_name,
+                    started,
+                    "cancelled",
+                    str(exc),
+                    task_version,
+                    code_version,
+                )
+                raise asyncio.CancelledError from exc
+            await task.cancel()
+        except Exception as exc:
+            await asyncio.to_thread(
+                _record_initial_failure,
+                config,
+                mode,
+                task_name,
+                started,
+                "startup_failed",
+                str(exc),
+                task_version,
+                code_version,
+            )
+            raise
         try:
             result = await task.result()
         except asyncio.CancelledError:
@@ -89,11 +175,21 @@ async def evaluate(
             await task.cancel()
             result = await task.result()
         patch = result.patch if result.patch_complete else None
-        acceptance = (
-            Acceptance("not_run", "attempt_cancelled")
-            if cancelled
-            else await asyncio.to_thread(accept_patch, baseline, patch, rule, config.image)
-        )
+        if cancelled:
+            acceptance = Acceptance("not_run", "attempt_cancelled")
+        else:
+            checking = asyncio.create_task(asyncio.to_thread(accept_patch, baseline, patch, rule, config.image))
+            try:
+                acceptance = await asyncio.shield(checking)
+            except asyncio.CancelledError:
+                cancelled = True
+                try:
+                    await checking
+                except Exception:
+                    pass
+                acceptance = Acceptance("not_run", "attempt_cancelled")
+            except Exception as exc:
+                acceptance = Acceptance("not_run", "acceptance_error: " + str(exc))
         replay: dict[str, str] | None = None
         if check_replay is not None:
             try:
@@ -126,20 +222,7 @@ async def evaluate(
             },
             "baseline_sha256": result.baseline_sha256,
             "model": {"id": config.model_id, "base_url": config.base_url},
-            "limits": {
-                "image": config.image,
-                "policy": config.policy,
-                "cpus": config.cpus,
-                "memory_bytes": config.memory_bytes,
-                "pids": config.pids,
-                "workspace_bytes": config.workspace_bytes,
-                "snapshot_bytes": config.snapshot_bytes,
-                "task_timeout": config.task_timeout,
-                "max_model_attempts": config.max_model_attempts,
-                "token_budget": config.token_budget,
-                "context_window": config.context_window,
-                "max_tokens": config.max_tokens,
-            },
+            "limits": _limits(config),
             "budget": result.budget,
             "elapsed_seconds": time.monotonic() - started,
             "estimated_cost": known_cost,

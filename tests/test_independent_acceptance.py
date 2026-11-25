@@ -34,8 +34,10 @@ def test_rules_are_separate_from_repository_tests(tmp_path: Path) -> None:
         "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
         "diff --git a/test_value.py b/test_value.py\n--- a/test_value.py\n+++ b/test_value.py\n@@ -1 +1 @@\n-assert False\n+assert True\n"
     )
-    accepted = accept_patch(baseline, patch, '{"python_ast": {"value.py": "VALUE = 2"}}', image)
-    rejected = accept_patch(baseline, patch, '{"python_ast": {"value.py": "VALUE = 3"}}', image)
-    assert accepted.status == "passed"
-    assert rejected.status == "failed"
+    rule = '{"python_ast": {"value.py": "VALUE = 2", "test_value.py": "assert False"}}'
+    assert accept_patch(baseline, patch, rule, image).status == "failed"
+    patch.write_text(
+        "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    )
+    assert accept_patch(baseline, patch, rule, image).status == "passed"
     assert (baseline / "value.py").read_text() == "VALUE = 1\n"

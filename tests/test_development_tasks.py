@@ -56,6 +56,12 @@ def test_cross_file_task_requires_both_repairs(tmp_path: Path) -> None:
     assert accept_patch(baseline, patch, rule, image).status == "failed"
     patch.write_text("".join(patches))
     assert accept_patch(baseline, patch, rule, image).status == "passed"
+    patch.write_text(
+        "".join(patches)
+        + "diff --git a/rates/__init__.py b/rates/__init__.py\nnew file mode 100644\n"
+        + "--- /dev/null\n+++ b/rates/__init__.py\n@@ -0,0 +1 @@\n+RATE = 1\n"
+    )
+    assert accept_patch(baseline, patch, rule, image).status == "failed"
 
 
 @pytest.mark.parametrize(
@@ -252,6 +258,33 @@ async def test_evaluation_records_startup_failure_without_exposing_credential(tm
     data = reports[0].read_text()
     assert "start-secret" not in data
     assert json.loads(data)["execution"]["reason"] == "startup_failed"
+
+
+async def test_evaluation_records_missing_baseline(tmp_path: Path) -> None:
+    import asyncio
+    import json
+
+    from aster_harness import TaskConfig
+    from aster_harness.evaluation import evaluate
+
+    config = TaskConfig(
+        repository=tmp_path / "missing",
+        storage_dir=tmp_path / "out",
+        image="sha256:" + "0" * 64,
+        goal="fix",
+        api_key="key",
+        base_url="https://example.invalid/v1",
+        model_id="script",
+        context_window=4096,
+        max_tokens=128,
+    )
+    with pytest.raises(FileNotFoundError):
+        await evaluate(config, rule='{"python_ast": {"value.py": "VALUE = 2"}}')
+    reports = await asyncio.to_thread(lambda: list((tmp_path / "out").glob("*/evaluation.json")))
+    assert len(reports) == 1
+    result = json.loads(reports[0].read_text())
+    assert result["execution"]["reason"] == "startup_failed"
+    assert result["independent_acceptance"]["status"] == "not_run"
 
 
 async def test_evaluation_rejects_output_inside_original_repository(tmp_path: Path) -> None:
