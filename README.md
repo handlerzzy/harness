@@ -96,6 +96,8 @@ Python 应用可向 `TaskConfig` 传入 `policy="interactive"` 和异步 `approv
 
 报告分别记录 Agent 终止原因、普通 Shell 命令结果和产物可用性；`--verify` 指定任务副本中的普通验证命令，其通过不代表独立验收通过。CLI 在任务完成、补丁非空且完整、Session 完整、验证命令及所有其他命令成功时返回 0；取消返回 130，其余情况返回非零值。产物保留在本地，可能包含仓库内容和任务输出，应按本地数据管理。
 
+发行安装、可复现演示、实测安全证据和限制见 [发行验收与安全证据](docs/release-acceptance.md)。
+
 ## Python SDK
 
 ```python

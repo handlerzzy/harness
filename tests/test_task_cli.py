@@ -289,3 +289,117 @@ def test_cli_interrupt_waits_for_cleanup_and_returns_cancelled(tmp_path, interac
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_installed_cli_reports_two_child_identities(tmp_path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from tests.test_sdk import chunk, sse
+    from tests.test_sdk_tools import call, tool_chunk
+
+    image = os.environ.get("TASK_DOCKER_IMAGE")
+    if not image:
+        pytest.skip("TASK_DOCKER_IMAGE required")
+    source = tmp_path / "source"
+    source.mkdir()
+    started = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    parent_calls = 0
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal parent_calls
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = request["messages"]
+            if "read-only child" in messages[0].get("content", ""):
+                index = 0 if "first investigation" in str(messages[-1]["content"]) else 1
+                started[index].set()
+                release.wait(timeout=15)
+                delta = chunk(json.dumps({"conclusion": "done", "evidence": [], "unresolved": []}), finish="stop")
+            else:
+                with lock:
+                    parent_calls += 1
+                    number = parent_calls
+                if number <= 2:
+                    goal = ("first investigation", "second investigation")[number - 1]
+                    delta = tool_chunk(
+                        call(0, json.dumps({"goal": goal}), call_id=f"d{number}", name="delegate"), finish="tool_calls"
+                    )
+                elif number == 3:
+                    assert all(event.wait(timeout=15) for event in started)
+                    release.set()
+                    delta = tool_chunk(
+                        call(0, json.dumps({"command": "printf changed > note.txt"}), call_id="write", name="bash"),
+                        finish="tool_calls",
+                    )
+                elif number <= 5:
+                    delta = tool_chunk(
+                        call(0, json.dumps({"timeout": 5}), call_id=f"wait{number}", name="wait_child"),
+                        finish="tool_calls",
+                    )
+                else:
+                    delta = chunk("done", finish="stop")
+            body = sse(delta)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cli = (
+        [os.environ["ASTER_TEST_CLI"]]
+        if "ASTER_TEST_CLI" in os.environ
+        else [sys.executable, "-m", "aster_harness.task_cli"]
+    )
+    try:
+        completed = subprocess.run(
+            [
+                *cli,
+                "--repository",
+                str(source),
+                "--output",
+                str(tmp_path / "out"),
+                "--image",
+                image,
+                "--goal",
+                "Investigate with two children and write note",
+                "--base-url",
+                f"http://127.0.0.1:{server.server_port}/v1",
+                "--model",
+                "test",
+                "--context-window",
+                "8192",
+                "--max-tokens",
+                "256",
+                "--verify",
+                "test -s note.txt",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            env={**os.environ, "ASTER_API_KEY": "cli-test-secret"},
+            timeout=45,
+        )
+    finally:
+        release.set()
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+    result = json.loads(completed.stdout)
+    trace = [json.loads(line) for line in Path(result["trace"]).read_text().splitlines()]
+    children = [event for event in trace if event.get("type") == "child_started"]
+    assert len(children) == 2
+    assert len({event["agent_id"] for event in children}) == 2
+    for child in children:
+        assert f"agent={child['agent_id']} parent={child['parent_agent_id']} run={child['run_id']}" in completed.stderr
+    assert result["resources_released"]
