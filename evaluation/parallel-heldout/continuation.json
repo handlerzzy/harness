@@ -1,0 +1,119 @@
+{
+  "status": "continuation-frozen-before-live-runs",
+  "code_commit": "eb8db4c3f5da744368dbfdbcc8156531d8a51d32",
+  "code_version": "source-sha256:04cc5028638fb595a1f8fa3bb46e51f822ba57af3690093b5f71a60d3c23b39c",
+  "model_id": "deepseek-flash",
+  "model_version_limit": "Provider alias can change; no immutable revision selected.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "context_window": 128000,
+  "max_tokens": 512,
+  "max_model_attempts": 8,
+  "token_budget": 20000,
+  "policy": "autonomous",
+  "cost_assumption": {
+    "currency": "CNY",
+    "input_per_million": 2,
+    "output_per_million": 8,
+    "basis": "Conservative peak rates with all input treated as cache misses; https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+  },
+  "reserve_cny": 3,
+  "tasks": [
+    {
+      "task": "inventory",
+      "category": "parallel-investigation",
+      "task_version": "63a5c90bafcd77e1a126e8f6b5a56ae62c0edc2e39e0fc5bd68973d255534f37",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "invoice",
+      "category": "parallel-investigation",
+      "task_version": "dc46cffec46ccc8acd94ef33fe376944d42bb09000ab16249fff77784a2515ea",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "order",
+      "category": "parallel-investigation",
+      "task_version": "a7a27e0b4c7cd7eee11ba7ebcdf2f8927f11af866e3e09efb21b42de86fb8fcf",
+      "repetitions_per_arm": 2
+    },
+    {
+      "task": "shipment",
+      "category": "parallel-investigation",
+      "task_version": "dd215ba755355d1273ead98cfb11892bc516591d919d1e3867a03597640b3af5",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "subscription",
+      "category": "parallel-investigation",
+      "task_version": "2ff535cf2724d4aee0808729b810494d3b7169d44c004fcdf6b9dddf0fa8bcbf",
+      "repetitions_per_arm": 1
+    }
+  ],
+  "schedule": [
+    {
+      "original_schedule_index": 4,
+      "task": "invoice",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "original_schedule_index": 5,
+      "task": "order",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "original_schedule_index": 6,
+      "task": "order",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "original_schedule_index": 7,
+      "task": "order",
+      "repeat": 2,
+      "collaboration": true
+    },
+    {
+      "original_schedule_index": 8,
+      "task": "order",
+      "repeat": 2,
+      "collaboration": false
+    },
+    {
+      "original_schedule_index": 9,
+      "task": "shipment",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "original_schedule_index": 10,
+      "task": "shipment",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "original_schedule_index": 11,
+      "task": "subscription",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "original_schedule_index": 12,
+      "task": "subscription",
+      "repeat": 1,
+      "collaboration": true
+    }
+  ],
+  "supersedes": null,
+  "note": "Additional independent-fault tasks; earlier results remain separate.",
+  "continuation_of": "freeze.json; original attempts 1-3 preserved unchanged",
+  "classification": "Used continuation; not untouched held-out evidence. Original started attempts remain in the paired analysis.",
+  "cost_guard": {
+    "currency": "CNY",
+    "minimum_available_balance": 3,
+    "max_observed_balance_debit": 3,
+    "check": "Query provider account before and after every attempt; stop if unavailable, balance below minimum, or observed decrease exceeds limit. Unknown usage alone does not stop this user-requested continuation; retain all unknown and estimated usage separately. Balance snapshots may lag, include other activity, and cannot guarantee billing limits."
+  },
+  "original_stop": "The first frozen plan stopped on unknown usage; this new continuation explicitly changes that stop rule without changing task input, order, model, resources, or per-task budgets."
+}
