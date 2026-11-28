@@ -49,6 +49,7 @@ async def run(args: argparse.Namespace) -> int:
                 max_tokens=args.max_tokens,
                 max_model_attempts=args.max_model_attempts,
                 token_budget=args.token_budget,
+                collaboration=not args.no_collaboration,
                 http_client=client,
             ),
             rule=rule,
@@ -85,6 +86,7 @@ def main() -> int:
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--max-model-attempts", type=int, default=40)
     parser.add_argument("--token-budget", type=int, default=200_000)
+    parser.add_argument("--no-collaboration", action="store_true")
     parser.add_argument("--input-price-per-million", type=float)
     parser.add_argument("--output-price-per-million", type=float)
     parser.add_argument("--currency")

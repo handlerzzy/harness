@@ -41,6 +41,7 @@ def _limits(config: TaskConfig) -> dict[str, Any]:
     return {
         "image": config.image,
         "policy": config.policy,
+        "collaboration": config.collaboration,
         "cpus": config.cpus,
         "memory_bytes": config.memory_bytes,
         "pids": config.pids,

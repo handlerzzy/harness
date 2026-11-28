@@ -43,7 +43,8 @@ def test_packaged_development_replay_runs_to_independent_acceptance(tmp_path: Pa
     assert report["replay"]["status"] == "complete"
 
 
-def test_scripted_evaluation_cli_saves_a_reproducible_attempt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("disable_collaboration", [False, True])
+def test_scripted_evaluation_cli_saves_a_reproducible_attempt(tmp_path: Path, disable_collaboration: bool) -> None:
     image = os.environ.get("TASK_DOCKER_IMAGE")
     if not image:
         pytest.skip("TASK_DOCKER_IMAGE required")
@@ -86,6 +87,7 @@ def test_scripted_evaluation_cli_saves_a_reproducible_attempt(tmp_path: Path) ->
             str(script),
             "--image",
             image,
+            *(["--no-collaboration"] if disable_collaboration else []),
         ],
         capture_output=True,
         text=True,
@@ -99,6 +101,7 @@ def test_scripted_evaluation_cli_saves_a_reproducible_attempt(tmp_path: Path) ->
     assert report["mode"] == "script"
     assert report["task_version"] and report["code_version"]
     assert report["budget"]["attempts"] == 2
+    assert report["limits"]["collaboration"] is not disable_collaboration
     assert report["replay"]["status"] == "complete"
 
 

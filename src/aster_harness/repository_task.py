@@ -105,6 +105,7 @@ class TaskConfig:
     )
     approval_timeout: float = 300
     observability: LangfuseConfig | None = None
+    collaboration: bool = True
 
 
 @dataclass(frozen=True)
@@ -761,6 +762,10 @@ class RepositoryTask:
                 ),
             ]
         )
+        if not self.config.collaboration:
+            tools = [
+                tool for tool in tools if tool.name not in {"delegate", "send_child", "wait_child", "verify_evidence"}
+            ]
         return tools
 
     async def _preview_tool_result(
