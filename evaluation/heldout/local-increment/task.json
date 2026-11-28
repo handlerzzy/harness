@@ -1,0 +1,8 @@
+{
+  "id": "local-increment-v1",
+  "split": "heldout",
+  "category": "local",
+  "goal": "Fix increment.py: calculate(value) must return value plus one. Keep the existing function and express the result directly in its return statement. Keep only the original source files in the final workspace; do not leave generated files or directories. Do not change unrelated code.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "acceptance": "Host-controlled exact Python AST and complete file set."
+}

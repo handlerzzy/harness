@@ -1,0 +1,294 @@
+{
+  "status": "frozen-before-live-runs",
+  "code_commit": "eb8db4c3f5da744368dbfdbcc8156531d8a51d32",
+  "code_version": "source-sha256:04cc5028638fb595a1f8fa3bb46e51f822ba57af3690093b5f71a60d3c23b39c",
+  "model_id": "deepseek-flash",
+  "model_version_limit": "Provider alias can change; no immutable revision selected.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "context_window": 128000,
+  "max_tokens": 512,
+  "max_model_attempts": 8,
+  "token_budget": 20000,
+  "policy": "autonomous",
+  "cost_assumption": {
+    "currency": "CNY",
+    "input_per_million": 2,
+    "output_per_million": 8,
+    "basis": "Conservative peak rates with all input treated as cache misses; https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+  },
+  "reserve_cny": 8,
+  "tasks": [
+    {
+      "task": "cross-discount",
+      "category": "cross-file",
+      "task_version": "24e7a57157abd6d08982c7b8591f58f6ca012d70b1ecc4d5e2d11238404e5d64",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "cross-rebate",
+      "category": "cross-file",
+      "task_version": "164b75f9cbf1c3e1571631c18be96d2b21541074abb68cd7dadd43df5260d46c",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "cross-service",
+      "category": "cross-file",
+      "task_version": "aaa6a7da998f8b2aa3a559b744840e80409884198e23a7b4a226c60d86950a42",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "cross-surcharge",
+      "category": "cross-file",
+      "task_version": "5d405781862fd23ddf217b0ed9ed6c03cbe958f1446ef99d787de7b8cf49888e",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "cross-tax",
+      "category": "cross-file",
+      "task_version": "4ec5d74ee6474c2f1df1efac7f4e700c39285d919a1b1f82ccf43cf6c42de644",
+      "repetitions_per_arm": 2
+    },
+    {
+      "task": "investigate-freight",
+      "category": "investigation",
+      "task_version": "2ba6d9801d4599604300523e05676f2584da1ae24a7747788addcda5f7392f14",
+      "repetitions_per_arm": 2
+    },
+    {
+      "task": "investigate-handling",
+      "category": "investigation",
+      "task_version": "b6817f089a6e5f21a2b033b64db4ca037617b890a996c62ad780dd89421f9d1d",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "investigate-insurance",
+      "category": "investigation",
+      "task_version": "16679be16437972296a3f8b95506e73d2cf53371ae1a3265aff0a73bd071816e",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "investigate-loyalty",
+      "category": "investigation",
+      "task_version": "158da587cd82a7c97d2eeb86473fc7b4e46a0ab268351facac279e4b779f029b",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "investigate-seasonal",
+      "category": "investigation",
+      "task_version": "b68cb510b11ede8f31cba0f579e93e071155bac8a2e9400e74e8e6060f066b89",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "local-difference",
+      "category": "local",
+      "task_version": "900e9aad1ca010e554cccc12fb6523c341fe49990499dbe9c279ae19930f0e01",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "local-half",
+      "category": "local",
+      "task_version": "dd6ac784fa7154fac0d41eccb1eedddcd93f22c8c802638c9d4e1253b31164cd",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "local-increment",
+      "category": "local",
+      "task_version": "26fae16b584bdfd818a7b1565d0f86010aa0f511023a3201cb8891e2731f590f",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "local-square",
+      "category": "local",
+      "task_version": "72dfdb5d7a73a02c7d6846085d1858de667bee40c046d590d39d94874d167d9b",
+      "repetitions_per_arm": 2
+    },
+    {
+      "task": "local-triple",
+      "category": "local",
+      "task_version": "6a673cf63e20c426333fd4d1734ee51e9a271c5497dd2d74ae82bdf4d2ca4030",
+      "repetitions_per_arm": 1
+    }
+  ],
+  "schedule": [
+    {
+      "task": "cross-discount",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "cross-discount",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "cross-rebate",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "cross-rebate",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "cross-service",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "cross-service",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "cross-surcharge",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "cross-surcharge",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "cross-tax",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "cross-tax",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "cross-tax",
+      "repeat": 2,
+      "collaboration": true
+    },
+    {
+      "task": "cross-tax",
+      "repeat": 2,
+      "collaboration": false
+    },
+    {
+      "task": "investigate-freight",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "investigate-freight",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "investigate-freight",
+      "repeat": 2,
+      "collaboration": false
+    },
+    {
+      "task": "investigate-freight",
+      "repeat": 2,
+      "collaboration": true
+    },
+    {
+      "task": "investigate-handling",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "investigate-handling",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "investigate-insurance",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "investigate-insurance",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "investigate-loyalty",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "investigate-loyalty",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "investigate-seasonal",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "investigate-seasonal",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "local-difference",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "local-difference",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "local-half",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "local-half",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "local-increment",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "local-increment",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "local-square",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "local-square",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "local-square",
+      "repeat": 2,
+      "collaboration": false
+    },
+    {
+      "task": "local-square",
+      "repeat": 2,
+      "collaboration": true
+    },
+    {
+      "task": "local-triple",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "local-triple",
+      "repeat": 1,
+      "collaboration": true
+    }
+  ]
+}

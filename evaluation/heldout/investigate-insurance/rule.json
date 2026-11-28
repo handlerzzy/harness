@@ -1,0 +1,7 @@
+{
+  "python_ast": {
+    "config.py": "RATE = 0.04\n",
+    "engine.py": "from config import RATE\n\ndef compute(amount):\n    return amount * (1 + RATE)\n",
+    "api.py": "from engine import compute\n\ndef quote(amount):\n    return compute(amount)\n"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "id": "investigate-freight-v1",
+  "split": "heldout",
+  "category": "investigation",
+  "goal": "The public api.quote(amount) should add an 8% freight charge. Investigate the call chain and repair the existing RATE setting and compute formula. Preserve the api.py wrapper, existing imports, and use a direct return expression. Keep only the original source files in the final workspace; do not leave generated files or directories. Do not change unrelated code.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "acceptance": "Host-controlled exact Python AST and complete file set."
+}

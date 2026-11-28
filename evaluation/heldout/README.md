@@ -1,0 +1,9 @@
+# Frozen collaboration experiment
+
+The 15 `*-v1` tasks are held out from development, grouped into local, cross-file, and call-chain investigation tasks. The five tasks in `evaluation/development/` are development data. These small, highly similar exercises are not representative of general repository work or complex parallel investigation.
+
+The host-only `rule.json` compares the complete file set and Python AST against a reference without executing repository code. It can reject semantically equivalent implementations and does not establish behavioral correctness beyond the narrow, specified structure. Reference patches were checked with the independent acceptance runner before the experiment. The model receives only `task.json`'s goal and a fresh copy of `baseline/`.
+
+`freeze.json` records the pre-run task versions, selected repetitions, exact schedule, limits, model alias, pricing assumption and image. Task versions are produced by the existing evaluation runner over the goal, rule and baseline contents. Each scheduled execution must retain its own output, including failures; no best-of selection is allowed. The three first-category representatives run twice in each arm; all others run once. Alternating arm order is predefined. The 36 trials use the same settings except `collaboration` and have equal per-task total budgets. Autonomous approval does not incur human approval wait.
+
+Live results and potentially sensitive event traces are retained locally in `.scratch/agent-engineering-upgrade/evaluation-runs/`, not committed. The model name is a provider alias, not an immutable model revision; a provider change during a run cannot be ruled out. Cost estimates use peak cache-miss input and output prices (CNY 2 and 8 per million respectively), so actual billing may differ. Unknown usage is not free; halt if unknown usage or an unexpected failure prevents reasonable cost control. Check the provider bill separately.

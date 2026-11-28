@@ -1,0 +1,5 @@
+{
+  "python_ast": {
+    "triple.py": "def calculate(value):\n    return value * 3\n"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "id": "cross-tax-v1",
+  "split": "heldout",
+  "category": "cross-file",
+  "goal": "Fix the pricing calculation to add 10% tax. Set rates.RATE to 0.1 and use it in pricing.total(price), preserving the existing import and a direct return expression. Keep only the original source files in the final workspace; do not leave generated files or directories. Do not change unrelated code.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "acceptance": "Host-controlled exact Python AST and complete file set."
+}

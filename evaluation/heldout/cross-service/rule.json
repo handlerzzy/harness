@@ -1,0 +1,6 @@
+{
+  "python_ast": {
+    "rates.py": "RATE = 0.15\n",
+    "pricing.py": "from rates import RATE\n\ndef total(price):\n    return price * (1 + RATE)\n"
+  }
+}
