@@ -1,0 +1,7 @@
+{
+  "python_ast": {
+    "first.py": "def first(stock):\n    return stock - 4\n",
+    "second.py": "def second(restock):\n    return restock * 2\n",
+    "api.py": "from first import first\nfrom second import second\n\ndef summary(stock, restock):\n    return first(stock), second(restock)\n"
+  }
+}

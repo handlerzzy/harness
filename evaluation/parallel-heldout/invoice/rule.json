@@ -1,0 +1,7 @@
+{
+  "python_ast": {
+    "first.py": "def first(subtotal):\n    return subtotal + 10\n",
+    "second.py": "def second(subtotal):\n    return subtotal / 10\n",
+    "api.py": "from first import first\nfrom second import second\n\ndef summary(subtotal):\n    return first(subtotal), second(subtotal)\n"
+  }
+}

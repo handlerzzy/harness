@@ -1,0 +1,7 @@
+{
+  "python_ast": {
+    "first.py": "def first(weight):\n    return weight * 2\n",
+    "second.py": "def second(days):\n    return days - 1\n",
+    "api.py": "from first import first\nfrom second import second\n\ndef summary(weight, days):\n    return first(weight), second(days)\n"
+  }
+}

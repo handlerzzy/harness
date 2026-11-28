@@ -1,0 +1,116 @@
+{
+  "status": "frozen-before-live-runs",
+  "code_commit": "eb8db4c3f5da744368dbfdbcc8156531d8a51d32",
+  "code_version": "source-sha256:04cc5028638fb595a1f8fa3bb46e51f822ba57af3690093b5f71a60d3c23b39c",
+  "model_id": "deepseek-flash",
+  "model_version_limit": "Provider alias can change; no immutable revision selected.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "context_window": 128000,
+  "max_tokens": 512,
+  "max_model_attempts": 8,
+  "token_budget": 20000,
+  "policy": "autonomous",
+  "cost_assumption": {
+    "currency": "CNY",
+    "input_per_million": 2,
+    "output_per_million": 8,
+    "basis": "Conservative peak rates with all input treated as cache misses; https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+  },
+  "reserve_cny": 3,
+  "tasks": [
+    {
+      "task": "inventory",
+      "category": "parallel-investigation",
+      "task_version": "2159070f28a6e1e900bfa97a125abf05dabeb1961124e33be4271bbb87f05761",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "invoice",
+      "category": "parallel-investigation",
+      "task_version": "fa77c4cbf90e0639530b1ef93c403ceae6b34d012934a651db5092b2436babea",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "order",
+      "category": "parallel-investigation",
+      "task_version": "55e213889896bc100ccb34c7fc55ccd15f79d5395ebdc5aa52da56c221a39a3d",
+      "repetitions_per_arm": 2
+    },
+    {
+      "task": "shipment",
+      "category": "parallel-investigation",
+      "task_version": "c0a14564917a150cf3227bdeb450e37d4cc62b6362431c138c727f62a063c924",
+      "repetitions_per_arm": 1
+    },
+    {
+      "task": "subscription",
+      "category": "parallel-investigation",
+      "task_version": "8b366740a9bc453e768d8008b46be1eb14e035f2af1e8421e97b1f975dc677fa",
+      "repetitions_per_arm": 1
+    }
+  ],
+  "schedule": [
+    {
+      "task": "inventory",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "inventory",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "invoice",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "invoice",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "order",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "order",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "order",
+      "repeat": 2,
+      "collaboration": true
+    },
+    {
+      "task": "order",
+      "repeat": 2,
+      "collaboration": false
+    },
+    {
+      "task": "shipment",
+      "repeat": 1,
+      "collaboration": true
+    },
+    {
+      "task": "shipment",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "subscription",
+      "repeat": 1,
+      "collaboration": false
+    },
+    {
+      "task": "subscription",
+      "repeat": 1,
+      "collaboration": true
+    }
+  ],
+  "supersedes": null,
+  "note": "Additional independent-fault tasks; earlier results remain separate."
+}

@@ -1,0 +1,8 @@
+{
+  "id": "parallel-shipment-v1",
+  "split": "heldout",
+  "category": "parallel-investigation",
+  "goal": "The shipment summary must return package weight doubled and delivery days reduced by one. Investigate the repository and fix both independent defects. Keep the api.py summary wrapper, function signatures and direct return expressions. Keep only the original source files; do not leave generated files or directories.",
+  "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
+  "acceptance": "Host-controlled exact Python AST and complete file set."
+}
