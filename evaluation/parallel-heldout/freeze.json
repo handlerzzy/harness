@@ -21,31 +21,31 @@
     {
       "task": "inventory",
       "category": "parallel-investigation",
-      "task_version": "2159070f28a6e1e900bfa97a125abf05dabeb1961124e33be4271bbb87f05761",
+      "task_version": "63a5c90bafcd77e1a126e8f6b5a56ae62c0edc2e39e0fc5bd68973d255534f37",
       "repetitions_per_arm": 1
     },
     {
       "task": "invoice",
       "category": "parallel-investigation",
-      "task_version": "fa77c4cbf90e0639530b1ef93c403ceae6b34d012934a651db5092b2436babea",
+      "task_version": "dc46cffec46ccc8acd94ef33fe376944d42bb09000ab16249fff77784a2515ea",
       "repetitions_per_arm": 1
     },
     {
       "task": "order",
       "category": "parallel-investigation",
-      "task_version": "55e213889896bc100ccb34c7fc55ccd15f79d5395ebdc5aa52da56c221a39a3d",
+      "task_version": "a7a27e0b4c7cd7eee11ba7ebcdf2f8927f11af866e3e09efb21b42de86fb8fcf",
       "repetitions_per_arm": 2
     },
     {
       "task": "shipment",
       "category": "parallel-investigation",
-      "task_version": "c0a14564917a150cf3227bdeb450e37d4cc62b6362431c138c727f62a063c924",
+      "task_version": "dd215ba755355d1273ead98cfb11892bc516591d919d1e3867a03597640b3af5",
       "repetitions_per_arm": 1
     },
     {
       "task": "subscription",
       "category": "parallel-investigation",
-      "task_version": "8b366740a9bc453e768d8008b46be1eb14e035f2af1e8421e97b1f975dc677fa",
+      "task_version": "2ff535cf2724d4aee0808729b810494d3b7169d44c004fcdf6b9dddf0fa8bcbf",
       "repetitions_per_arm": 1
     }
   ],

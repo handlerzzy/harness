@@ -2,7 +2,7 @@
   "id": "parallel-inventory-v1",
   "split": "heldout",
   "category": "parallel-investigation",
-  "goal": "The inventory summary must return stock reduced by four and restock quantity doubled. Investigate the repository and fix both independent defects. Keep the api.py summary wrapper, function signatures and direct return expressions. Keep only the original source files; do not leave generated files or directories.",
+  "goal": "The inventory summary must return stock reduced by four and restock quantity doubled. Investigate the repository and fix both independent defects. Keep the api.py summary wrapper, function signatures and direct return expressions. Keep only the original source files; do not leave generated files or directories. If delegation tools are available, delegate the two independent investigations in parallel before making changes; otherwise investigate them yourself.",
   "image": "sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7",
   "acceptance": "Host-controlled exact Python AST and complete file set."
 }
