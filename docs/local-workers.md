@@ -51,6 +51,32 @@ the startup receipt, during the main Agent's work or after its current response
 ends. `send_parent` sends intermediate notices; `wait_child` waits for a notice.
 Ending one main response does not cancel a running worker.
 
+To continue the same worker, call `subagent` with its `worker_id` and a new
+`task`. An idle worker starts a new run with its existing Session and worktree;
+a running worker accepts the task as steering, consumed after the current tool
+batch. Each run has its own `run_id`, report and patch; steering receipts have
+a `message_id`. A message left unprocessed by cancellation or failure is
+reported as `child_message_unprocessed` and as a `message_unprocessed`
+notification, with that ID. Reusing an identity with `context_mode` is invalid.
+Neither ordinary continuation nor steering copies the parent's later files.
+
+`cancel_worker` stops the current worker run and waits for it to stop. It keeps
+the Session, worktree and partial artifacts, and the parent may explicitly
+continue the worker in the same task process. `close_worker` stops a running
+worker if necessary and closes its identity; its worktree and artifacts remain
+at the returned path, including unintegrated changes. An unknown or closed ID
+is rejected. If stopping cannot be confirmed, the operation fails and the
+worker remains unavailable rather than deleting its worktree or reporting a
+successful stop. Waiting for notifications, including a timeout or
+`task.cancel_wait()`, does not cancel a worker.
+If a steered request is cancelled before the worker produces a model response,
+the host reports it as unprocessed and omits it from later model contexts; the
+saved Session remains an audit of what happened. To dispose of retained work
+explicitly, call `discard_worker` with a **closed** worker's ID. This deletes
+its retained workspace, per-run worker artifacts and saved worker Session;
+report records and task traces remain and may refer to paths that no longer
+exist. Integration is a separate, later feature.
+
 Each worker has an independent worktree seeded from the main Agent's **actual
 working content** at delegation: tracked modifications and deletions, and new
 non-ignored files. Explicit `worker_include_paths` add ignored files or directory
@@ -63,7 +89,8 @@ unchanged. Symlinks, hard links, special files, submodules, unmerged indexes,
 sparse checkouts, nested repositories and non-Git directories are rejected.
 
 Artifacts remain under `<storage>/<task>/workers/<worker>/`: `baseline.tar`,
-`baseline.json`, `workspace/`, `delivery/`, `changes.patch`, and command logs.
+`baseline.json`, `workspace/`, per-run `delivery-<run_id>/` and
+`changes-<run_id>.patch`, and command logs.
 `child-results.jsonl` links the worker/run identity, baseline digest, actual
 patch, command exit results and saved child session. The patch applies to the
 recorded baseline and contains only changes made after delegation. Parent
@@ -71,11 +98,11 @@ changes made later do not enter that worktree. Completion means that the worker
 finished its response; it does not mean its patch was integrated or independently
 accepted. The main task's patch contains its own workspace changes.
 
-This first ticket supports creation and one worker round. Requests with
-`worker_id` or `sync_workspace: true` fail explicitly: persistent continuation,
-steering, worker-level cancel/close, configurable capacity, integration and
-workspace synchronization are delivered by the following tickets. The existing
-capacity of two active workers and task-wide model budget/deadline apply.
+`sync_workspace: true` remains unavailable and fails explicitly. Configurable
+capacity, integration and workspace synchronization are delivered by the
+following tickets. The existing capacity of two active workers and task-wide
+model budget/deadline apply. Worker patches describe changes against the
+original captured baseline; they are not an incremental integration protocol.
 `collaboration=False` removes delegation. Cancelling the whole task stops active
 model/tool execution and retains partial worker files, patches and sessions.
 

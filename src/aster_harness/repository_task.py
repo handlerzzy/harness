@@ -739,7 +739,8 @@ class RepositoryTask:
                 original: Any = original,
                 name: str = name,
             ) -> AgentToolResult:
-                frozen = await self._authorize(name, call_id, args, signal, actor=worker_id, run_id=run_id)
+                active_run_id = self._delegation.run_ids.get(worker_id, run_id) if worker_id else run_id
+                frozen = await self._authorize(name, call_id, args, signal, actor=worker_id, run_id=active_run_id)
                 try:
                     if name in {"write", "edit", "bash"}:
                         async with self._delegation.mutation_guard(cast(DockerTaskEnv, env), signal):
@@ -807,7 +808,8 @@ class RepositoryTask:
         async def read_evidence(
             call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
         ) -> AgentToolResult:
-            frozen = await self._authorize("read", call_id, args, signal, actor=worker_id, run_id=run_id)
+            active_run_id = self._delegation.run_ids.get(worker_id, run_id) if worker_id else run_id
+            frozen = await self._authorize("read", call_id, args, signal, actor=worker_id, run_id=active_run_id)
             return await self._read_reference(frozen, worker_id or self.agent_id, signal)
 
         tools.extend(

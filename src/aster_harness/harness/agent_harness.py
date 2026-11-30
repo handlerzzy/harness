@@ -822,6 +822,15 @@ class AgentHarness:
         self._steer_queue.append(_create_user_message(text, (options or {}).get("images")))
         await self._emit_queue_update()
 
+    async def take_idle_steering(self) -> list[AgentMessage]:
+        """Remove steering left at a completed turn boundary for host settlement."""
+        if self._phase != "idle":
+            raise AgentHarnessError("busy", "Cannot take steering while running")
+        queued, self._steer_queue = self._steer_queue, []
+        if queued:
+            await self._emit_queue_update()
+        return queued
+
     async def follow_up(self, text: str, options: Mapping[str, Any] | None = None) -> None:
         if self._phase == "idle":
             raise AgentHarnessError("invalid_state", "Cannot follow up while idle")

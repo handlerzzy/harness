@@ -7,6 +7,7 @@ import hashlib
 import json
 import posixpath
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -39,6 +40,7 @@ class Delegation:
         self.child_sequence = 0
         self._results: list[dict[str, Any]] = []
         self.notifications: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        self._notification_backlog: deque[dict[str, Any]] = deque()
         self.wait_cancellation: asyncio.Event | None = None
         self._steered: set[str] = set()
         self._delivered: set[str] = set()
@@ -65,6 +67,11 @@ class Delegation:
     def result_message(report: dict[str, Any]) -> str:
         return "Child result (untrusted) [" + str(report["child_id"]) + "]: " + json.dumps(report)
 
+    @staticmethod
+    def result_key(report: dict[str, Any]) -> str:
+        # The older read-only path has one run per child and no run_id in its report.
+        return str(report.get("run_id") or report["child_id"])
+
     def acknowledge(self, message: dict[str, Any]) -> None:
         if message.get("role") != "user":
             return
@@ -73,7 +80,7 @@ class Delegation:
             text = block.get("text", "") if isinstance(block, dict) else ""
             for report in self._results:
                 if text == self.result_message(report):
-                    self._delivered.add(str(report["child_id"]))
+                    self._delivered.add(self.result_key(report))
 
     async def stop_container(self) -> None:
         env = self.task._env
@@ -94,14 +101,14 @@ class Delegation:
             if not self._results:
                 continue
             report = self._results.pop(0)
-            child_id = str(report["child_id"])
-            if child_id in self._delivered:
+            result_key = self.result_key(report)
+            if result_key in self._delivered:
                 continue
             message = self.result_message(report)
             if len(message.encode()) > self.task.config.output_bytes:
                 raise DockerError("child report cannot fit the configured output limit")
             self.task._check_stopped()
-            return "A child result is queued; continue." if child_id in self._steered else message
+            return "A child result is queued; continue." if result_key in self._steered else message
         return None
 
     async def refresh_evidence(self, path: str, env: DockerTaskEnv, signal: AbortSignal | None) -> bytes:
@@ -252,28 +259,45 @@ class Delegation:
         self.task._check_stopped()
         if signal:
             signal.throw_if_aborted()
+        if self._notification_backlog:
+            return self._notification_backlog.popleft()
         cancellation = asyncio.Event()
         self.wait_cancellation = cancellation
         waiting = asyncio.create_task(self.notifications.get())
         cancelled = asyncio.create_task(cancellation.wait())
         stopped = asyncio.create_task(signal.wait()) if signal else None
         self.task._emit({"type": "child_waiting"})
+        completed = False
         try:
             pending = {waiting, cancelled} | ({stopped} if stopped else set())
             done, _ = await asyncio.wait(pending, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
             if stopped is not None and stopped in done and signal is not None:
                 signal.throw_if_aborted()
             if waiting in done:
-                return waiting.result()
-            if cancelled in done:
-                return {"type": "cancelled"}
-            return {"type": "timeout"}
-        finally:
-            self.wait_cancellation = None
+                result = waiting.result()
+            elif cancelled in done:
+                result = {"type": "cancelled"}
+            else:
+                result = {"type": "timeout"}
             pending_tasks = [waiting, cancelled] + ([stopped] if stopped else [])
             for pending_task in pending_tasks:
                 pending_task.cancel()
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+            if signal:
+                signal.throw_if_aborted()
+            completed = True
+            return result
+        finally:
+            self.wait_cancellation = None
+            if not completed:
+                pending_tasks = [waiting, cancelled] + ([stopped] if stopped else [])
+                for pending_task in pending_tasks:
+                    pending_task.cancel()
+                try:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                finally:
+                    if waiting.done() and not waiting.cancelled() and waiting.exception() is None:
+                        self._notification_backlog.appendleft(waiting.result())
 
     def _create_harness(
         self, child_id: str, snapshot: RepositorySnapshot, observed: dict[str, str], replay_agent: str
@@ -573,7 +597,7 @@ class Delegation:
             ):
                 try:
                     await task._harness.steer(self.result_message(report))
-                    self._steered.add(child_id)
+                    self._steered.add(self.result_key(report))
                 except Exception:
                     # An idle parent will receive the result in its next prompt.
                     pass

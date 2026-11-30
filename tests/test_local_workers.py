@@ -62,6 +62,454 @@ def done(text: str) -> httpx.Response:
     return httpx.Response(200, content=sse(chunk(text, finish="stop")))
 
 
+async def test_worker_continues_with_its_session_and_workspace(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    parent_count = 0
+    worker_requests: list[dict] = []
+    parent_requests: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        payload = json.loads(request.content)
+        if request.extensions["aster_agent"] != "main":
+            worker_requests.append(payload)
+            if len(worker_requests) == 1:
+                return tool("write", {"path": "worker.txt", "content": "first"}, "first-write")
+            if len(worker_requests) == 2:
+                return done("Remember the cobalt marker")
+            return done("Follow-up completed")
+        parent_requests.append(payload)
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Create the first artifact"}, "spawn")
+        if parent_count == 2:
+            return tool("wait_child", {"timeout": 5}, "wait-first")
+        if parent_count == 3:
+            receipt = next(e for e in events if e.get("toolCallId") == "spawn" and e["type"] == "tool_execution_end")
+            return tool(
+                "subagent",
+                {"worker_id": receipt["result"]["details"]["worker_id"], "task": "Recall the marker"},
+                "continue",
+            )
+        if parent_count == 4:
+            return tool("wait_child", {"timeout": 5}, "wait-second")
+        return done("Finished")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(events.append)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    continuation = next(e for e in events if e.get("toolCallId") == "continue" and e["type"] == "tool_execution_end")
+    assert not continuation["isError"]
+    reports = [json.loads(line) for line in result.child_reports.read_text().splitlines()]
+    assert len(reports) == 2
+    assert reports[0]["worker_id"] == reports[1]["worker_id"]
+    assert reports[0]["run_id"] != reports[1]["run_id"]
+    assert Path(reports[1]["workspace"]).joinpath("worker.txt").read_text() == "first"
+    assert "cobalt marker" in json.dumps(worker_requests[-1]["messages"])
+    parent_messages = parent_requests[-1]["messages"]
+    for report in reports:
+        assert (
+            sum(
+                report["run_id"] in json.dumps(message) and "Child result" in json.dumps(message)
+                for message in parent_messages
+            )
+            == 1
+        )
+
+
+async def test_running_worker_receives_steering_after_its_tool_batch(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    worker_started = asyncio.Event()
+    steering_accepted = asyncio.Event()
+    parent_count = 0
+    worker_requests: list[dict] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        payload = json.loads(request.content)
+        if request.extensions["aster_agent"] != "main":
+            worker_requests.append(payload)
+            if len(worker_requests) == 1:
+                worker_started.set()
+                await steering_accepted.wait()
+                return tool("write", {"path": "batch.txt", "content": "batch finished"}, "worker-write")
+            return done("Steering received")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Work on the first request"}, "spawn-steer")
+        if parent_count == 2:
+            await worker_started.wait()
+            receipt = next(
+                e for e in events if e.get("toolCallId") == "spawn-steer" and e["type"] == "tool_execution_end"
+            )
+            return tool(
+                "subagent",
+                {"worker_id": receipt["result"]["details"]["worker_id"], "task": "Use the violet marker"},
+                "steer",
+            )
+        return done("Parent finished")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+
+        def observe(event: dict) -> None:
+            events.append(event)
+            if event.get("type") == "tool_execution_end" and event.get("toolCallId") == "steer":
+                steering_accepted.set()
+
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    receipt = next(e for e in events if e.get("toolCallId") == "steer" and e["type"] == "tool_execution_end")
+    assert not receipt["isError"]
+    assert "violet marker" in json.dumps(worker_requests[-1]["messages"])
+    messages = worker_requests[-1]["messages"]
+    assert next(i for i, message in enumerate(messages) if message.get("role") == "tool") < next(
+        i for i, message in enumerate(messages) if "violet marker" in json.dumps(message)
+    )
+
+
+async def test_message_at_worker_turn_end_is_not_lost(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    worker_ended = asyncio.Event()
+    worker_id = ""
+    parent_count = 0
+    worker_requests: list[dict] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        payload = json.loads(request.content)
+        if request.extensions["aster_agent"] != "main":
+            worker_requests.append(payload)
+            return done("Worker response")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Finish the first turn"}, "spawn-race")
+        if parent_count == 2:
+            await worker_ended.wait()
+            return tool("subagent", {"worker_id": worker_id, "task": "Handle the amber marker"}, "race-message")
+        return done("Parent finished")
+
+    def observe(event: dict) -> None:
+        nonlocal worker_id
+        events.append(event)
+        if event.get("type") == "child_started":
+            worker_id = event["child_id"]
+        if event.get("type") == "child_agent_end":
+            worker_ended.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    receipt = next(e for e in events if e.get("toolCallId") == "race-message" and e["type"] == "tool_execution_end")
+    assert not receipt["isError"]
+    assert any("amber marker" in json.dumps(request["messages"]) for request in worker_requests)
+
+
+async def test_cancel_during_steered_model_request_settles_and_does_not_replay_message(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    first_request = asyncio.Event()
+    steering_sent = asyncio.Event()
+    steered_request = asyncio.Event()
+    never = asyncio.Event()
+    worker_requests: list[dict] = []
+    worker_id = ""
+    parent_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        payload = json.loads(request.content)
+        if request.extensions["aster_agent"] != "main":
+            worker_requests.append(payload)
+            if len(worker_requests) == 1:
+                first_request.set()
+                await steering_sent.wait()
+                return tool("write", {"path": "batch.txt", "content": "done"}, "batch-write")
+            if len(worker_requests) == 2:
+                steered_request.set()
+                await never.wait()
+            return done("Resumed")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Start"}, "spawn-stream")
+        if parent_count == 2:
+            await first_request.wait()
+            return tool("subagent", {"worker_id": worker_id, "task": "Do the crimson request"}, "stream-steer")
+        if parent_count == 3:
+            await steered_request.wait()
+            return tool("cancel_worker", {"worker_id": worker_id}, "stream-cancel")
+        if parent_count == 4:
+            return tool("subagent", {"worker_id": worker_id, "task": "Resume for a different task"}, "stream-resume")
+        return done("Finished")
+
+    def observe(event: dict) -> None:
+        nonlocal worker_id
+        events.append(event)
+        if event.get("type") == "child_started" and not worker_id:
+            worker_id = event["child_id"]
+        if event.get("type") == "tool_execution_end" and event.get("toolCallId") == "stream-steer":
+            steering_sent.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    accepted = next(e for e in events if e.get("type") == "child_message_accepted")
+    assert any(
+        e.get("type") == "child_message_unprocessed" and e.get("message_id") == accepted["message_id"] for e in events
+    )
+    assert "crimson request" in json.dumps(worker_requests[1]["messages"])
+    assert "crimson request" not in json.dumps(worker_requests[-1]["messages"])
+
+
+async def test_continuing_idle_worker_respects_existing_capacity(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    release = asyncio.Event()
+    both_started = asyncio.Event()
+    active_workers: set[str] = set()
+    parent_count = 0
+    first_worker = ""
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        agent = request.extensions["aster_agent"]
+        if agent != "main":
+            if agent != "child-1":
+                active_workers.add(agent)
+                if len(active_workers) == 2:
+                    both_started.set()
+                await release.wait()
+            return done("Worker finished")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Finish first"}, "capacity-first")
+        if parent_count == 2:
+            return tool("wait_child", {"timeout": 5}, "capacity-wait")
+        if parent_count in (3, 4):
+            return tool("subagent", {"task": "Hold a slot"}, f"capacity-{parent_count}")
+        if parent_count == 5:
+            await both_started.wait()
+            return tool("subagent", {"worker_id": first_worker, "task": "Continue"}, "capacity-resume")
+        release.set()
+        return done("Finished")
+
+    def observe(event: dict) -> None:
+        nonlocal first_worker
+        events.append(event)
+        if event.get("type") == "child_started" and not first_worker:
+            first_worker = event["child_id"]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    failure = next(e for e in events if e.get("toolCallId") == "capacity-resume" and e["type"] == "tool_execution_end")
+    assert failure["isError"]
+    assert "capacity" in json.dumps(failure["result"])
+
+
+async def test_wait_timeout_and_cancel_wait_do_not_cancel_local_worker(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    release = asyncio.Event()
+    parent_count = 0
+    wait_count = 0
+    task = None
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        if request.extensions["aster_agent"] != "main":
+            await release.wait()
+            return done("Worker survived waiting")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Wait for release"}, "wait-spawn")
+        if parent_count == 2:
+            return tool("wait_child", {"timeout": 0}, "wait-timeout")
+        if parent_count == 3:
+            return tool("wait_child", {"timeout": 10}, "wait-cancelled")
+        release.set()
+        return done("Finished")
+
+    def observe(event: dict) -> None:
+        nonlocal wait_count
+        events.append(event)
+        if event.get("type") == "child_waiting":
+            wait_count += 1
+            if wait_count == 2:
+                assert task is not None and task.cancel_wait()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    for call_id, expected in (("wait-timeout", "timeout"), ("wait-cancelled", "cancelled")):
+        ending = next(e for e in events if e.get("type") == "tool_execution_end" and e.get("toolCallId") == call_id)
+        assert ending["result"]["details"]["type"] == expected
+    report = json.loads(result.child_reports.read_text().splitlines()[0])
+    assert report["stopReason"] == "completed"
+    assert report["conclusion"] == "Worker survived waiting"
+
+
+async def test_unconfirmed_stop_cannot_close_or_delete_worker_workspace(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    parent_count = 0
+    worker_id = ""
+    workspace: Path | None = None
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        if request.extensions["aster_agent"] != "main":
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return done("Released")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Wait on model"}, "unconfirmed-spawn")
+        if parent_count == 2:
+            await started.wait()
+            return tool("cancel_worker", {"worker_id": worker_id}, "unconfirmed-cancel")
+        if parent_count == 3:
+            return tool("close_worker", {"worker_id": worker_id}, "unconfirmed-close")
+        release.set()
+        return done("Finished")
+
+    def observe(event: dict) -> None:
+        nonlocal worker_id, workspace
+        events.append(event)
+        if event.get("type") == "child_started":
+            worker_id = event["child_id"]
+            workspace = Path(event["workspace"])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    for call_id in ("unconfirmed-cancel", "unconfirmed-close"):
+        ending = next(e for e in events if e.get("type") == "tool_execution_end" and e.get("toolCallId") == call_id)
+        assert ending["isError"]
+    assert workspace is not None and await asyncio.to_thread(workspace.exists)
+    assert not any(e.get("type") == "child_closed" for e in events)
+
+
+async def test_cancel_worker_stops_command_allows_continuation_and_close_retains_artifacts(tmp_path: Path) -> None:
+    import os
+
+    source = repository(tmp_path)
+    events: list[dict] = []
+    parent_count = 0
+    worker_count = 0
+    worker_requests: list[dict] = []
+    workspace: Path | None = None
+    worker_id = ""
+    retained_before_discard = False
+    session_before_discard = False
+    worker_pid = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count, worker_count, retained_before_discard, session_before_discard, worker_pid
+        if request.extensions["aster_agent"] != "main":
+            worker_count += 1
+            worker_requests.append(json.loads(request.content))
+            if worker_count == 1:
+                return tool(
+                    "bash",
+                    {"command": "echo $$ > pid.txt; printf partial > partial.txt; sleep 60; touch never.txt"},
+                    "worker-long",
+                )
+            return done("Continued after cancellation")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Start a command"}, "spawn-cancel")
+        if parent_count == 2:
+            assert workspace is not None
+
+            async def wait_for_process() -> None:
+                while not workspace.joinpath("partial.txt").exists():  # noqa: ASYNC110
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(wait_for_process(), 5)
+            worker_pid = int(workspace.joinpath("pid.txt").read_text())
+            return tool(
+                "subagent", {"worker_id": worker_id, "task": "Queued before cancellation"}, "steer-before-cancel"
+            )
+        if parent_count == 3:
+            return tool("cancel_worker", {"worker_id": worker_id}, "cancel-worker")
+        if parent_count == 4:
+            return tool("subagent", {"worker_id": worker_id, "task": "Continue explicitly"}, "resume-worker")
+        if parent_count == 5:
+            return tool("wait_child", {"timeout": 5}, "wait-resume")
+        if parent_count == 6:
+            return tool("close_worker", {"worker_id": worker_id}, "close-worker")
+        if parent_count == 7:
+            return tool("subagent", {"worker_id": worker_id, "task": "Do not reopen"}, "closed-worker")
+        if parent_count == 8:
+            assert workspace is not None
+            retained_before_discard = workspace.joinpath("partial.txt").read_text() == "partial"
+            session_before_discard = (
+                tmp_path / "out" / task.task_id / "child-sessions" / (worker_id + ".json")
+            ).exists()
+            return tool("discard_worker", {"worker_id": worker_id}, "discard-worker")
+        return done("Parent finished")
+
+    def observe(event: dict) -> None:
+        nonlocal workspace, worker_id
+        events.append(event)
+        if event.get("type") == "child_started" and not worker_id:
+            workspace = Path(event["workspace"])
+            worker_id = event["child_id"]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 25)
+    assert result.reason == "completed", result.error
+    for name in ("steer-before-cancel", "cancel-worker", "resume-worker", "close-worker", "discard-worker"):
+        assert not next(e for e in events if e.get("toolCallId") == name and e["type"] == "tool_execution_end")[
+            "isError"
+        ]
+    assert next(e for e in events if e.get("toolCallId") == "closed-worker" and e["type"] == "tool_execution_end")[
+        "isError"
+    ]
+    assert workspace is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker_pid, 0)
+    assert retained_before_discard
+    assert session_before_discard
+    assert not await asyncio.to_thread(workspace.exists)
+    assert not await asyncio.to_thread(
+        (tmp_path / "out" / task.task_id / "child-sessions" / (worker_id + ".json")).exists
+    )
+    reports = [json.loads(line) for line in result.child_reports.read_text().splitlines()]
+    assert [report["stopReason"] for report in reports] == ["aborted", "completed"]
+    assert all([not await asyncio.to_thread(Path(report["patch"]).exists) for report in reports])
+    assert worker_count == 2
+    assert "Queued before cancellation" not in json.dumps(worker_requests[-1]["messages"])
+    accepted = next(e for e in events if e.get("type") == "child_message_accepted")
+    assert any(
+        e.get("type") == "child_message_unprocessed" and e.get("message_id") == accepted["message_id"] for e in events
+    )
+
+
 async def test_local_worker_changes_are_retained_against_dirty_baseline_without_touching_source(tmp_path: Path) -> None:
     source = repository(tmp_path)
     original = (

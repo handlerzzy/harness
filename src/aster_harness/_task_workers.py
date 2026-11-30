@@ -7,10 +7,12 @@ import copy
 import hashlib
 import io
 import json
+import shutil
 import tarfile
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -24,12 +26,67 @@ from ._task_worktree import archive_paths, capture_git, prepare_worktree
 from .abort import AbortSignal
 from .harness.agent_harness import AgentHarness
 from .harness.session import Session
-from .harness.types import ExecutionEnv
+from .harness.types import AgentHarnessError, ExecutionEnv
 from .models import Models
 from .types import AgentTool, AgentToolResult, AgentToolUpdateCallback
 
 
+@dataclass
+class WorkerData:
+    env: LocalTaskEnv
+    directory: Path
+    baseline: bytes
+    commands: list[dict[str, Any]]
+
+
 class Workers(Delegation):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._worker_data: dict[str, WorkerData] = {}
+        self._pending: dict[str, list[str]] = {}
+        self._finishing: set[str] = set()
+        self._stopping: set[str] = set()
+        self._closed: dict[str, Path] = {}
+        self._discarding: set[str] = set()
+        self._accepted: dict[str, dict[str, str]] = {}
+        self._in_context: dict[str, set[str]] = {}
+        self._cancelled_messages: dict[str, set[str]] = {}
+
+    @staticmethod
+    def _message_id(message: str) -> str | None:
+        prefix = "[worker message "
+        if not message.startswith(prefix) or "]" not in message:
+            return None
+        return message[len(prefix) :].partition("]")[0]
+
+    def _settle_unprocessed(self, worker_id: str, message: str, reason: str) -> None:
+        message_id = self._message_id(message)
+        if message_id is None or self._accepted[worker_id].get(message_id) != "accepted":
+            return
+        self._accepted[worker_id][message_id] = "unprocessed"
+        self._in_context[worker_id].discard(message_id)
+        self._cancelled_messages[worker_id].add(message_id)
+        self._event("child_message_unprocessed", worker_id, message_id=message_id, reason=reason)
+        try:
+            self.notify_parent(worker_id, "message_unprocessed", message_id=message_id, reason=reason)
+        except Exception as exc:
+            self.task._record_cleanup_failure("worker message settlement could not be queued: " + str(exc))
+
+    def _settle_messages(self, worker_id: str, messages: list[Any], reason: str) -> None:
+        for message in messages:
+            content = message.get("content", [])
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        self._settle_unprocessed(worker_id, str(block.get("text", "")), reason)
+
+    async def stop(self) -> None:
+        self._stopping.update(self._children)
+        for worker_id, harness in list(self._harnesses.items()):
+            cleared = await harness.abort()
+            self._settle_messages(worker_id, cleared["clearedSteer"], "task stopped")
+        await asyncio.gather(*list(self._children.values()))
+
     @asynccontextmanager
     async def mutation_guard(
         self, env: DockerTaskEnv | LocalTaskEnv, signal: AbortSignal | None
@@ -46,11 +103,14 @@ class Workers(Delegation):
             self.task._check_stopped()
             if signal:
                 signal.throw_if_aborted()
-            if "worker_id" in args:
-                raise ValueError("worker continuation is not available in this version")
             if args.get("sync_workspace"):
                 raise ValueError("sync_workspace requires an existing idle worker and is not available in this version")
-            receipt = await self.spawn(args["task"], args.get("context_mode", "fresh"), signal)
+            if "worker_id" in args:
+                if "context_mode" in args:
+                    raise ValueError("context_mode is only valid for a new worker")
+                receipt = await self.continue_worker(args["worker_id"], args["task"], signal)
+            else:
+                receipt = await self.spawn(args["task"], args.get("context_mode", "fresh"), signal)
             return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
 
         async def wait(
@@ -59,11 +119,37 @@ class Workers(Delegation):
             notice = await self.wait_notification(args.get("timeout", 10), signal)
             return {"content": [{"type": "text", "text": json.dumps(notice)}], "details": notice}
 
+        async def control(
+            _id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None, *, close: bool
+        ) -> AgentToolResult:
+            if signal:
+                signal.throw_if_aborted()
+            receipt = await self.stop_worker(args["worker_id"], close=close)
+            return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
+
+        async def cancel_worker(
+            call_id: str, args: Any, signal: AbortSignal | None, update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            return await control(call_id, args, signal, update, close=False)
+
+        async def close_worker(
+            call_id: str, args: Any, signal: AbortSignal | None, update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            return await control(call_id, args, signal, update, close=True)
+
+        async def discard_worker(
+            _id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            if signal:
+                signal.throw_if_aborted()
+            receipt = await self.discard_worker(args["worker_id"])
+            return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
+
         return [
             AgentTool(
                 "subagent",
                 "Subagent",
-                "Delegate an independent search, summary, analysis or implementation to a background worker. Returns its ID immediately; results arrive separately.",
+                "Delegate work to a background worker. Returns its ID immediately; results arrive separately. Pass worker_id to continue it.",
                 {
                     "type": "object",
                     "properties": {
@@ -97,7 +183,110 @@ class Workers(Delegation):
                 wait,
                 execution_mode="sequential",
             ),
+            *[
+                AgentTool(
+                    name,
+                    label,
+                    description,
+                    {
+                        "type": "object",
+                        "properties": {"worker_id": {"type": "string", "minLength": 1}},
+                        "required": ["worker_id"],
+                        "additionalProperties": False,
+                    },
+                    execute,
+                    execution_mode="sequential",
+                )
+                for name, label, description, execute in (
+                    (
+                        "cancel_worker",
+                        "Cancel worker",
+                        "Stop the current worker run, retaining its session and artifacts.",
+                        cancel_worker,
+                    ),
+                    (
+                        "close_worker",
+                        "Close worker",
+                        "Stop and close a worker, retaining its workspace and artifacts.",
+                        close_worker,
+                    ),
+                    (
+                        "discard_worker",
+                        "Discard worker",
+                        "Permanently discard a closed worker's retained workspace and artifacts.",
+                        discard_worker,
+                    ),
+                )
+            ],
         ]
+
+    async def stop_worker(self, worker_id: str, *, close: bool) -> dict[str, Any]:
+        async with self.lifecycle_lock:
+            self.task._check_stopped()
+            harness = self._harnesses.get(worker_id)
+            if harness is None:
+                raise ValueError("unknown or closed worker")
+            if worker_id in self._stopping:
+                raise ValueError("worker stop is already in progress or unconfirmed")
+            self._stopping.add(worker_id)
+            current = self._children.get(worker_id)
+            finishing = worker_id in self._finishing
+        try:
+            if current is not None and not finishing:
+                cleared = await asyncio.wait_for(asyncio.shield(harness.abort()), timeout=5)
+                self._settle_messages(worker_id, cleared["clearedSteer"], "cancelled")
+            report = await asyncio.wait_for(asyncio.shield(current), timeout=5) if current is not None else None
+            if close:
+                worker = self._worker_data[worker_id]
+                await asyncio.wait_for(asyncio.shield(worker.env.stop()), timeout=5)
+                async with self.lifecycle_lock:
+                    self._harnesses.pop(worker_id, None)
+                    self._session_storages.pop(worker_id, None)
+                    self._worker_data.pop(worker_id, None)
+                    self._pending.pop(worker_id, None)
+                    self._accepted.pop(worker_id, None)
+                    self._in_context.pop(worker_id, None)
+                    self._cancelled_messages.pop(worker_id, None)
+                    self._closed[worker_id] = worker.directory
+                status = "closed"
+                workspace = str(worker.directory / "workspace")
+            else:
+                status = "cancelled" if report and report["stopReason"] == "aborted" else "idle"
+                workspace = self._worker_data[worker_id].env.cwd
+            self._event("child_" + status, worker_id, workspace=workspace)
+        except BaseException:
+            # Keep the identity unavailable when stopping cannot be confirmed.
+            raise
+        else:
+            self._stopping.discard(worker_id)
+            return {"worker_id": worker_id, "run_id": self.run_ids[worker_id], "status": status, "workspace": workspace}
+
+    async def discard_worker(self, worker_id: str) -> dict[str, Any]:
+        async with self.lifecycle_lock:
+            self.task._check_stopped()
+            directory = self._closed.get(worker_id)
+            if directory is None:
+                raise ValueError("only a closed worker can be discarded")
+            if worker_id in self._discarding:
+                raise ValueError("worker discard is already in progress or unconfirmed")
+            self._discarding.add(worker_id)
+        try:
+
+            def remove_artifacts() -> None:
+                shutil.rmtree(directory)
+                session_path = self.task.storage / self.task.task_id / "child-sessions" / (worker_id + ".json")
+                session_path.unlink(missing_ok=True)
+
+            await asyncio.to_thread(remove_artifacts)
+        except BaseException:
+            # Removal may have started; retain the tombstone and do not claim success.
+            raise
+        else:
+            async with self.lifecycle_lock:
+                self._closed.pop(worker_id, None)
+                self._discarding.discard(worker_id)
+            self._event("child_discarded", worker_id)
+            return {"worker_id": worker_id, "status": "discarded"}
 
     async def spawn(self, text: str, mode: str, signal: AbortSignal | None) -> dict[str, Any]:
         async with self.lifecycle_lock:
@@ -188,6 +377,9 @@ class Workers(Delegation):
                 )
             )
             self.child_sequence += 1
+            self._accepted[worker_id] = {}
+            self._in_context[worker_id] = set()
+            self._cancelled_messages[worker_id] = set()
             harness = AgentHarness(
                 {
                     "env": env,
@@ -217,7 +409,37 @@ class Workers(Delegation):
             )
             commands: list[dict[str, Any]] = []
 
+            def context_filter(value: dict[str, Any]) -> dict[str, Any]:
+                messages = []
+                for message in value["messages"]:
+                    content = message.get("content", [])
+                    blocks = content if isinstance(content, list) else []
+                    cancelled = message.get("role") == "user" and any(
+                        self._message_id(str(block.get("text", ""))) in self._cancelled_messages[worker_id]
+                        for block in blocks
+                        if isinstance(block, dict) and block.get("type") == "text"
+                    )
+                    if not cancelled:
+                        messages.append(message)
+                return {"messages": messages}
+
+            harness.on("context", context_filter)
+
             def event(value: dict[str, Any]) -> None:
+                if value.get("type") == "message_end":
+                    message = value.get("message", {})
+                    if message.get("role") == "user":
+                        content = message.get("content", [])
+                        if isinstance(content, list):
+                            for block in content:
+                                if isinstance(block, dict) and block.get("type") == "text":
+                                    message_id = self._message_id(str(block.get("text", "")))
+                                    if message_id and self._accepted[worker_id].get(message_id) == "accepted":
+                                        self._in_context[worker_id].add(message_id)
+                    elif message.get("role") == "assistant" and message.get("stopReason") not in {"aborted", "error"}:
+                        for message_id in self._in_context[worker_id]:
+                            self._accepted[worker_id][message_id] = "processed"
+                        self._in_context[worker_id].clear()
                 if value.get("type") == "tool_execution_end" and value.get("toolName") == "bash":
                     commands.append(
                         {
@@ -238,6 +460,8 @@ class Workers(Delegation):
             self.run_ids[worker_id] = run_id
             self._harnesses[worker_id] = harness
             self._session_storages[worker_id] = storage
+            self._worker_data[worker_id] = WorkerData(env, directory, archive, commands)
+            self._pending[worker_id] = []
             self._children[worker_id] = asyncio.create_task(
                 self._run_worker(worker_id, text, harness, env, directory, archive, commands)
             )
@@ -258,6 +482,71 @@ class Workers(Delegation):
                 "status": "started",
                 "workspace": str(workspace),
             }
+
+    async def continue_worker(self, worker_id: str, text: str, signal: AbortSignal | None) -> dict[str, Any]:
+        while True:
+            current: asyncio.Task[dict[str, Any]] | None = None
+            async with self.lifecycle_lock:
+                self.task._check_stopped()
+                if signal:
+                    signal.throw_if_aborted()
+                if (
+                    not text.strip()
+                    or self.task.config.api_key in text
+                    or len(text.encode()) > self.task.config.output_bytes
+                ):
+                    raise ValueError("invalid worker task or task exceeds output limit")
+                harness = self._harnesses.get(worker_id)
+                if harness is None:
+                    raise ValueError("unknown or closed worker")
+                if worker_id in self._stopping:
+                    raise ValueError("worker is stopping")
+                current = self._children.get(worker_id)
+                if current is not None and worker_id in self._finishing:
+                    pass  # Wait outside the lock until its report is durable.
+                elif current is not None:
+                    message_id = uuid.uuid4().hex
+                    message = f"[worker message {message_id}] {text}"
+                    self._accepted[worker_id][message_id] = "accepted"
+                    try:
+                        await harness.steer(message)
+                    except AgentHarnessError as exc:
+                        if exc.code != "invalid_state":
+                            self._accepted[worker_id].pop(message_id, None)
+                            raise
+                        self._pending[worker_id].append(message)
+                    self._event("child_message_accepted", worker_id, message_id=message_id)
+                    return {
+                        "worker_id": worker_id,
+                        "run_id": self.run_ids[worker_id],
+                        "message_id": message_id,
+                        "status": "accepted",
+                    }
+                else:
+                    if len(self._children) >= 2:
+                        raise ValueError("worker capacity is occupied")
+                    worker = self._worker_data[worker_id]
+                    run_id = uuid.uuid4().hex
+                    self.run_ids[worker_id] = run_id
+                    self._children[worker_id] = asyncio.create_task(
+                        self._run_worker(
+                            worker_id, text, harness, worker.env, worker.directory, worker.baseline, worker.commands
+                        )
+                    )
+                    self._event("child_started", worker_id, workspace=worker.env.cwd, continuation=True)
+                    return {"worker_id": worker_id, "run_id": run_id, "status": "started", "workspace": worker.env.cwd}
+            assert current is not None
+            if signal is None:
+                await asyncio.shield(current)
+            else:
+                stopped = asyncio.create_task(signal.wait())
+                try:
+                    await asyncio.wait({current, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                    signal.throw_if_aborted()
+                    await asyncio.shield(current)
+                finally:
+                    stopped.cancel()
+                    await asyncio.gather(stopped, return_exceptions=True)
 
     async def _run_worker(
         self,
@@ -284,9 +573,36 @@ class Workers(Delegation):
             "patch_complete": False,
         }
         try:
-            result = await harness.prompt(text)
+            result: Any
+            while True:
+                if worker_id in self._stopping:
+                    result = {"stopReason": "aborted", "content": []}
+                else:
+                    result = await harness.prompt(text)
+                async with self.lifecycle_lock:
+                    remaining = await harness.take_idle_steering()
+                    queued: list[str] = []
+                    for queued_message in remaining:
+                        content = queued_message.get("content", [])
+                        if isinstance(content, list):
+                            queued.extend(
+                                str(block.get("text", "")) for block in content if block.get("type") == "text"
+                            )
+                    queued.extend(self._pending[worker_id])
+                    self._pending[worker_id] = []
+                    if queued and result.get("stopReason") == "stop" and worker_id not in self._stopping:
+                        text, *self._pending[worker_id] = queued
+                        continue
+                    if queued:
+                        for message in queued:
+                            self._settle_unprocessed(worker_id, message, "worker stopped")
+                    self._finishing.add(worker_id)
+                    break
+            result_content = result.get("content", [])
             report["conclusion"] = "".join(
-                str(block.get("text", "")) for block in result.get("content", []) if block.get("type") == "text"
+                str(block.get("text", ""))
+                for block in result_content
+                if isinstance(block, dict) and block.get("type") == "text"
             )
             report["stopReason"] = (
                 "completed" if result.get("stopReason") == "stop" else result.get("stopReason", "error")
@@ -296,17 +612,30 @@ class Workers(Delegation):
         except (Exception, asyncio.CancelledError) as exc:
             report.update(stopReason="aborted" if isinstance(exc, asyncio.CancelledError) else "error", error=str(exc))
         finally:
+            async with self.lifecycle_lock:
+                self._finishing.add(worker_id)
+                try:
+                    leftover = await harness.take_idle_steering()
+                except AgentHarnessError:
+                    leftover = []
+                self._settle_messages(worker_id, leftover, "worker stopped")
+                for message in self._pending.pop(worker_id, []):
+                    self._settle_unprocessed(worker_id, message, "worker stopped")
+                for message_id, state in list(self._accepted[worker_id].items()):
+                    if state == "accepted":
+                        self._settle_unprocessed(worker_id, f"[worker message {message_id}]", "worker stopped")
+                self._pending[worker_id] = []
             try:
                 # Export tracked and non-ignored files plus explicit includes,
                 # without Git administrative data. The baseline itself stays immutable.
                 data = await asyncio.to_thread(
                     capture_git, Path(env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, archive_paths(baseline)
                 )
-                exported = directory / "delivery"
+                exported = directory / ("delivery-" + report["run_id"])
                 exported.mkdir()
                 with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as source:
                     extract_task_archive(source, exported)
-                patch = directory / "changes.patch"
+                patch = directory / ("changes-" + report["run_id"] + ".patch")
                 await asyncio.to_thread(create_patch, directory / "baseline.tar", exported, patch, cfg.output_bytes)
                 report.update(patch=str(patch), patch_complete=True)
             except Exception as exc:
@@ -339,10 +668,10 @@ class Workers(Delegation):
                     if task._harness:
                         try:
                             await task._harness.steer(self.result_message(notice))
-                            self._steered.add(worker_id)
+                            self._steered.add(report["run_id"])
                         except Exception:
                             pass  # idle parent receives the queued result after its round
             finally:
-                self._harnesses.pop(worker_id, None)
                 self._children.pop(worker_id, None)
+                self._finishing.discard(worker_id)
         return report
