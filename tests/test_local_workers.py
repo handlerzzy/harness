@@ -961,3 +961,206 @@ async def test_worker_git_index_changes_cannot_hide_changes_to_baseline_files(tm
         assert (recipient / "ignored-tracked.txt").read_text() == "worker changed\n"
 
     await asyncio.to_thread(apply_and_check)
+
+
+@pytest.mark.parametrize("capacity", [0, 1, 3])
+async def test_configured_worker_capacity_limits_concurrent_requests(tmp_path: Path, capacity: int) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    started: set[str] = set()
+    all_started = asyncio.Event()
+    release = asyncio.Event()
+    parent_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        agent = request.extensions["aster_agent"]
+        if agent != "main":
+            started.add(agent)
+            if len(started) == capacity:
+                all_started.set()
+            await release.wait()
+            return done("Worker completed")
+        parent_count += 1
+        if parent_count <= capacity:
+            return tool("subagent", {"task": "Wait for release"}, f"spawn-{parent_count}")
+        if parent_count == capacity + 1:
+            if capacity:
+                await asyncio.wait_for(all_started.wait(), 10)
+            return tool("subagent", {"task": "Exceed capacity"}, "excess")
+        release.set()
+        return done("Finished")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client, worker_capacity=capacity))
+        task.subscribe(events.append)
+        result = await asyncio.wait_for(task.result(), 20)
+    assert result.reason == "completed", result.error
+    assert len(started) == capacity
+    assert result.budget["attempts"] == parent_count + capacity
+    assert result.budget["inflight_attempts"] == 0
+    if capacity:
+        assert any(e["budget"]["inflight_attempts"] >= capacity + 1 for e in events if e["type"] == "budget_update")
+    failure = next(e for e in events if e.get("toolCallId") == "excess" and e["type"] == "tool_execution_end")
+    assert failure["isError"] and "capacity" in json.dumps(failure["result"])
+
+
+@pytest.mark.parametrize("stop", ["budget", "tokens", "deadline"])
+async def test_concurrent_workers_share_stop_and_preserve_artifacts(tmp_path: Path, stop: str) -> None:
+    source = repository(tmp_path)
+    events: list[dict] = []
+    requests: list[str] = []
+    workspaces: list[Path] = []
+    started: set[str] = set()
+    both_started = asyncio.Event()
+    parent_count = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        agent = request.extensions["aster_agent"]
+        requests.append(agent)
+        if agent != "main":
+            if agent not in started:
+                started.add(agent)
+                return tool("write", {"path": f"{agent}.txt", "content": agent}, f"write-{agent}")
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.Event().wait()
+        parent_count += 1
+        if parent_count <= 2:
+            return tool("subagent", {"task": "Write and wait"}, f"spawn-stop-{parent_count}")
+        await both_started.wait()
+        if stop == "deadline":
+            await asyncio.Event().wait()
+        return tool("read", {"path": "value.py"}, "read-until-budget")
+
+    def observe(event: dict) -> None:
+        events.append(event)
+        if event.get("type") == "child_started":
+            workspaces.append(Path(event["workspace"]))
+
+    options = (
+        {"max_model_attempts": 7}
+        if stop == "budget"
+        else {"token_budget": 45_000}
+        if stop == "tokens"
+        else {"task_timeout": 1.5}
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client, worker_capacity=2, **options))
+        task.subscribe(observe)
+        result = await asyncio.wait_for(task.result(), 15)
+    assert result.reason == ("deadline" if stop == "deadline" else "budget_exhausted"), result.error
+    assert len(workspaces) == 2
+    assert all(any(path.glob("child-*.txt")) for path in workspaces)
+    assert result.budget["attempts"] == len(requests)
+    assert result.budget["inflight_attempts"] == 0
+    assert any(e["budget"]["inflight_attempts"] >= 3 for e in events if e["type"] == "budget_update")
+    if stop == "budget":
+        assert len(requests) == 7
+    if stop == "tokens":
+        assert result.budget["token_limit"] == 45_000
+        assert result.budget["attempts"] < result.budget["max_attempts"]
+        assert all(e["budget"]["charged_tokens"] <= 45_000 for e in events if e["type"] == "budget_update")
+
+
+async def test_failed_worker_preparation_releases_capacity_and_preserves_other_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aster_harness import _task_workers
+
+    source = repository(tmp_path)
+    prepare = _task_workers.prepare_worktree
+    attempts = 0
+    events: list[dict] = []
+    release = asyncio.Event()
+    first_started = asyncio.Event()
+    parent_count = 0
+
+    def fail_once(archive: bytes, directory: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise ValueError("injected preparation failure")
+        return prepare(archive, directory)
+
+    monkeypatch.setattr(_task_workers, "prepare_worktree", fail_once)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        if request.extensions["aster_agent"] != "main":
+            first_started.set()
+            await release.wait()
+            return done("Worker survived")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Keep working"}, "survivor")
+        if parent_count == 2:
+            await first_started.wait()
+            return tool("subagent", {"task": "Fail preparation"}, "failed-prepare")
+        if parent_count == 3:
+            return tool("subagent", {"task": "Use released slot"}, "replacement")
+        release.set()
+        return done("Finished")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client, worker_capacity=2))
+        task.subscribe(events.append)
+        result = await asyncio.wait_for(task.result(), 15)
+    assert result.reason == "completed", result.error
+    failure = next(e for e in events if e.get("toolCallId") == "failed-prepare" and e["type"] == "tool_execution_end")
+    replacement = next(e for e in events if e.get("toolCallId") == "replacement" and e["type"] == "tool_execution_end")
+    assert failure["isError"] and "preparation" in json.dumps(failure["result"])
+    assert not replacement["isError"]
+    assert len([e for e in events if e["type"] == "child_completed"]) == 2
+    assert any(e["type"] == "child_start_failed" for e in events)
+
+
+async def test_unconfirmed_close_keeps_capacity_occupied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aster_harness._task_local import LocalTaskEnv
+
+    source = repository(tmp_path)
+    events: list[dict] = []
+    worker_id = ""
+    parent_count = 0
+    original_stop = LocalTaskEnv.stop
+
+    async def fail_worker_stop(env: LocalTaskEnv) -> None:
+        if "/workers/" in env.cwd:
+            raise RuntimeError("injected unconfirmed release")
+        await original_stop(env)
+
+    monkeypatch.setattr(LocalTaskEnv, "stop", fail_worker_stop)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_count
+        if request.extensions["aster_agent"] != "main":
+            return done("Done")
+        parent_count += 1
+        if parent_count == 1:
+            return tool("subagent", {"task": "Complete"}, "close-spawn")
+        if parent_count == 2:
+            return tool("wait_child", {"timeout": 5}, "close-wait")
+        if parent_count == 3:
+            return tool("close_worker", {"worker_id": worker_id}, "failed-close")
+        if parent_count == 4:
+            return tool("subagent", {"task": "Must not start"}, "occupied-after-close")
+        return done("Finished")
+
+    def observe(event: dict) -> None:
+        nonlocal worker_id
+        events.append(event)
+        if event.get("type") == "child_started":
+            worker_id = event["child_id"]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client, worker_capacity=1))
+        task.subscribe(observe)
+        await asyncio.wait_for(task.result(), 15)
+    failure = next(e for e in events if e.get("toolCallId") == "failed-close" and e["type"] == "tool_execution_end")
+    occupied = next(
+        e for e in events if e.get("toolCallId") == "occupied-after-close" and e["type"] == "tool_execution_end"
+    )
+    assert failure["isError"]
+    assert occupied["isError"] and "capacity" in json.dumps(occupied["result"])
+    assert len([e for e in events if e["type"] == "child_started"]) == 1

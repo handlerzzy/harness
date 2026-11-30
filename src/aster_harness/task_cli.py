@@ -48,6 +48,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--task-timeout", type=float, default=1800)
     p.add_argument("--max-model-attempts", type=int, default=40)
     p.add_argument("--token-budget", type=int, default=200_000)
+    p.add_argument("--worker-capacity", type=int, default=2, help="Maximum concurrently running local workers")
     p.add_argument("--stream-max-retries", type=int, default=2)
     p.add_argument("--max-verification-repairs", type=int, default=2)
     p.add_argument("--max-repeated-tool-failures", type=int, default=3)
@@ -135,6 +136,7 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             task_timeout=args.task_timeout,
             max_model_attempts=args.max_model_attempts,
             token_budget=args.token_budget,
+            worker_capacity=args.worker_capacity,
             stream_max_retries=args.stream_max_retries,
             max_verification_repairs=args.max_verification_repairs,
             max_repeated_tool_failures=args.max_repeated_tool_failures,

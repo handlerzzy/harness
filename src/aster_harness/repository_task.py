@@ -120,6 +120,7 @@ class TaskConfig:
     max_verification_repairs: int = 2
     max_repeated_tool_failures: int = 3
     worker_include_paths: tuple[str, ...] = ()
+    worker_capacity: int = 2
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,8 @@ def _archive_source(path: Path, limit: int) -> bytes:
 
 
 def _validate(config: TaskConfig) -> tuple[Path, Path]:
+    if type(config.worker_capacity) is not int or config.worker_capacity < 0:
+        raise ValueError("worker_capacity must be a non-negative integer")
     if config.image is not None and not isinstance(config.image, str):
         raise ValueError("image must be a fixed sha256 image ID or omitted for local execution")
     if not isinstance(config.worker_include_paths, tuple) or any(

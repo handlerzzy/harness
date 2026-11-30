@@ -98,12 +98,21 @@ changes made later do not enter that worktree. Completion means that the worker
 finished its response; it does not mean its patch was integrated or independently
 accepted. The main task's patch contains its own workspace changes.
 
-`sync_workspace: true` remains unavailable and fails explicitly. Configurable
-capacity, integration and workspace synchronization are delivered by the
-following tickets. The existing capacity of two active workers and task-wide
-model budget/deadline apply. Worker patches describe changes against the
+Set `TaskConfig.worker_capacity` (or CLI `--worker-capacity`) to a non-negative
+integer; the default is 2 and 0 rejects new worker runs. Capacity counts runs
+being prepared, executed or finalized, and stops whose resource release has not
+been confirmed. Idle workers do not occupy a slot. Continuing a running worker
+does not use another slot; starting a new turn on an idle worker requires one.
+The main Agent and every worker share the task-wide model attempt and token
+budget and deadline. Exhaustion stops the whole task and retains worker artifacts.
+`collaboration=False` removes delegation entirely. The existing explicit Docker
+delegation path retains its separate two-child limit.
+
+`sync_workspace: true` remains unavailable and fails explicitly. Integration
+and workspace synchronization are delivered by the following tickets.
+Worker patches describe changes against the
 original captured baseline; they are not an incremental integration protocol.
-`collaboration=False` removes delegation. Cancelling the whole task stops active
+Cancelling the whole task stops active
 model/tool execution and retains partial worker files, patches and sessions.
 
 Local execution requires Git and a usable shell. It runs native processes with

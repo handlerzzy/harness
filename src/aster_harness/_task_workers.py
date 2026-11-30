@@ -292,7 +292,7 @@ class Workers(Delegation):
         async with self.lifecycle_lock:
             task, cfg = self.task, self.task.config
             task._check_stopped()
-            if len(self._children) >= 2:
+            if len(self._children.keys() | self._stopping) >= cfg.worker_capacity:
                 raise ValueError("worker capacity is occupied")
             if not text.strip() or cfg.api_key in text or len(text.encode()) > cfg.output_bytes:
                 raise ValueError("invalid worker task or task exceeds output limit")
@@ -523,7 +523,7 @@ class Workers(Delegation):
                         "status": "accepted",
                     }
                 else:
-                    if len(self._children) >= 2:
+                    if len(self._children.keys() | self._stopping) >= self.task.config.worker_capacity:
                         raise ValueError("worker capacity is occupied")
                     worker = self._worker_data[worker_id]
                     run_id = uuid.uuid4().hex
