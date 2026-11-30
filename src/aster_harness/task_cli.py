@@ -10,20 +10,35 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ._task_observability import LangfuseConfig
 from .repository_task import TaskConfig, _redact, start_task
+from .types import ThinkingLevel
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Run one repository task in a restricted Docker copy")
+    p = argparse.ArgumentParser(
+        description="Run one repository task in a local Git worktree or an explicit Docker copy"
+    )
     p.add_argument("--repository", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--image", required=True, help="Fixed Docker image sha256 ID")
+    p.add_argument(
+        "--image", default=None, help="Opt in to Docker with a fixed image sha256 ID; omitted uses local Git"
+    )
+    p.add_argument(
+        "--worker-include",
+        action="append",
+        default=[],
+        help="Explicit repository-relative ignored file or directory to include",
+    )
     p.add_argument("--goal", required=True)
     p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
+    p.add_argument("--provider", default="openai-compatible", help="Use deepseek for a DeepSeek-compatible gateway")
+    p.add_argument(
+        "--thinking-level", choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"), default="high"
+    )
     p.add_argument("--context-window", type=int, required=True)
     p.add_argument("--max-tokens", type=int, required=True)
     p.add_argument("--verify", required=True, help="Ordinary verification command to run in the task copy")
@@ -33,6 +48,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--task-timeout", type=float, default=1800)
     p.add_argument("--max-model-attempts", type=int, default=40)
     p.add_argument("--token-budget", type=int, default=200_000)
+    p.add_argument("--stream-max-retries", type=int, default=2)
+    p.add_argument("--max-verification-repairs", type=int, default=2)
+    p.add_argument("--max-repeated-tool-failures", type=int, default=3)
     p.add_argument("--policy", choices=("autonomous", "interactive"), default="autonomous")
     p.add_argument("--approve-tool", action="append", choices=("read", "write", "edit", "bash"), default=[])
     p.add_argument("--langfuse-url", help="Opt in to Langfuse OTLP export; keys come from environment")
@@ -101,12 +119,15 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             repository=args.repository,
             storage_dir=args.output,
             image=args.image,
+            worker_include_paths=tuple(getattr(args, "worker_include", [])),
             goal=args.goal,
             api_key=api_key,
             base_url=args.base_url,
             model_id=args.model,
             context_window=args.context_window,
             max_tokens=args.max_tokens,
+            provider=args.provider,
+            thinking_level=cast(ThinkingLevel, args.thinking_level),
             output_bytes=args.output_bytes,
             workspace_bytes=args.workspace_bytes,
             command_timeout=args.command_timeout,
@@ -114,6 +135,9 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             task_timeout=args.task_timeout,
             max_model_attempts=args.max_model_attempts,
             token_budget=args.token_budget,
+            stream_max_retries=args.stream_max_retries,
+            max_verification_repairs=args.max_verification_repairs,
+            max_repeated_tool_failures=args.max_repeated_tool_failures,
             policy=args.policy,
             approval_tools=tuple(dict.fromkeys(["bash", *args.approve_tool])),
             approval_handler=_approval if args.policy == "interactive" else None,
@@ -157,7 +181,9 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             loop.remove_signal_handler(sig)
     report = _json(_redact(dataclasses.asdict(result), api_key))
     print(report)
-    failed_command = any(command.get("status") != "passed" for command in result.commands)
+    failed_command = any(
+        command.get("status") != "passed" and not command.get("verification") for command in result.commands
+    )
     if result.reason == "cancelled":
         return 130
     if (
@@ -166,6 +192,7 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
         or not result.patch_complete
         or result.patch.stat().st_size == 0
         or result.session is None
+        or any(session.get("error") or not session.get("path") for session in result.child_sessions)
         or result.report is None
         or result.verification != "passed"
         or any("log_error" in command for command in result.commands)

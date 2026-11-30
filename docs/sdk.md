@@ -216,7 +216,7 @@ Harness `navigate_tree()` 或仓库 `fork()` 操作。
 
 失败/取消的结果保留原有错误状态，不会记录为成功。重新打开不会自动执行已保存的
 工具调用。若中断发生在调用已保存而结果尚未保存之间，适配器仅在后续 HTTP 请求中
-为缺失结果补入 `No result provided`，已保存的真实结果保持原样，Session 中不会补写
+为缺失结果补入 `TOOL_OUTCOME_UNKNOWN` 并提示先检查实际状态，已保存的真实结果保持原样，Session 中不会补写
 成功或虚构执行记录。失败/取消的 assistant 消息保留在历史中，发送请求时省略。
 缺失结果无法证明外部副作用是否发生；应用应检查历史及实际状态后显式继续提问。
 这不提供崩溃后的执行接续、回滚、恰好一次执行或多个进程同时写入同一会话的保证。
@@ -299,6 +299,8 @@ HTTP 瞬时失败仍遵循模型访问层已有的有界重试，不重放已完
 
 ## 显式 skills 与提示模板
 
+可选 `coding_prompt=True` 将已加载 skills 的名称、描述与位置目录和实际工具的编码规程追加到稳定 system prompt；全文仍按需读取。默认显式调用和资源发现契约保持不变。DeepSeek 的 `thinking_level`、网关 `provider`、分页读取、保留项目指令与压缩/缓存评测口径见[上下文工程](context-engineering.md)。注意 SDK 默认 `off` 现在会真正关闭 DeepSeek thinking；仓库任务和评测入口默认为显式 `high`。
+
 通过已有加载器读取调用者指定的目录或文件，检查 diagnostics 后，将结果显式传给
 `create_harness(skills=..., prompt_templates=...)`：
 
@@ -333,13 +335,16 @@ Session 保存调用后的消息，打开时如需再次按名称调用资源，
 
 ## 请求与运行控制
 
-Chat Completions retries at most twice (three attempts total), waiting 100 ms
-and 200 ms by default. Only HTTP 408, 429, 500, 502, 503, 504, timeouts, network
+Chat Completions retries at most twice before streaming starts, with 100 ms
+and 200 ms exponential waits and ±10% jitter by default. Only HTTP 408, 429, 500, 502, 503, 504, timeouts, network
 failures, and remote protocol disconnects are eligible, and only before any model
 event (including `start`) has been published. Credential/configuration errors,
 other HTTP statuses, malformed model responses, and cancellation are not retried.
-Once generation starts, a failure preserves the partial content with
-`stopReason="error"`; it never joins a second attempt onto those deltas. Retries
+By default the SDK preserves an interrupted response with `stopReason="error"`.
+Opt into stream recovery using `create_harness(stream_max_retries=2)` or the
+`streamMaxRetries` stream option. Each abandoned response is saved as a separate
+failed message, followed by a fresh response; incomplete tool calls are never executed.
+It never joins a second attempt onto the abandoned deltas. Retries
 repeat the current request with its completed tool results, never the Agent task
 or its already executed tools. This does not promise deduplication of work inside
 the remote model service.
@@ -347,16 +352,42 @@ the remote model service.
 Configure this through the existing Harness options:
 
 ```python
-await harness.set_stream_options({"maxRetries": 1, "maxRetryDelayMs": 500})
-# Set maxRetries to 0 to disable retries.
+await harness.set_stream_options({
+    "maxRetries": 1, "streamMaxRetries": 2,
+    "retryBaseDelayMs": 500, "maxRetryDelayMs": 10_000,
+})
+# Set both retry limits to 0 to disable retries.
 ```
 
 `Models.stream_simple` and `complete_simple` accept the same options directly.
 `maxRetries` is a non-negative integer; `maxRetryDelayMs` is a finite non-negative
-cap on exponential waits starting at 100 ms (default cap: 1,000 ms). Server
-`Retry-After` headers do not extend these waits. Timeouts apply per attempt, so
-the default HTTP work for one model call is bounded by approximately 180.3 seconds
-including retries; cancellation also interrupts the backoff wait.
+cap on waits (default: 1,000 ms); `retryBaseDelayMs` defaults to 100 ms.
+Valid `Retry-After` (seconds or HTTP date) and `retry-after-ms` replace local waits.
+If the server's required wait exceeds the cap, recovery stops with
+`errorCode="retry_after_exceeds_limit"`, instead of retrying too early or waiting indefinitely.
+Quota/authentication failures and `x-should-retry: false` are not retried.
+Request and stream retry counts are additive, not multiplied. Each HTTP attempt
+has its own `timeoutMs` deadline, including heartbeat-only streams; cancellation
+interrupts both requests and backoff. RepositoryTask also enforces its shared task budget.
+
+Model streams emit `retry` events; Harness subscribers receive `model_retry` with
+`attempt`, `retryKind`, `errorCode`, and `delayMs`. Interrupted attempts include their
+failed message. Consumers should display separate attempts, not concatenate every
+text delta across retries. Error messages include `errorCode` and `retryable`, plus
+`httpStatus` when known. A retryable error can still end because its retry budget was exhausted.
+
+When a provider explicitly reports a context overflow, Harness can compact and
+repeat that model request once if automatic compaction is enabled. It retains the
+failed attempt, preserves tool/result pairing, and stops if compaction fails or
+the replacement request overflows again. This does not replay completed tools.
+
+`create_harness(max_repeated_tool_failures=3)` enables a conservative loop guard:
+three consecutive identical tool execution failures (name, arguments, failure output and exit code)
+emit `loop_stalled` and stop further model rounds. Successful or changed results
+reset the streak, so successful polling is unaffected. Unstarted sequential calls
+are blocked after the guard fires; already running parallel calls may settle.
+The SDK default is 0 (disabled); RepositoryTask enables it by default. The guard
+does not replace request, time, or token budgets.
 
 For concurrent cancellation, run `prompt()` in an asyncio task, then
 `await harness.abort()` from another task; await the prompt task to obtain the
@@ -495,6 +526,14 @@ send their results back to the model, and continue until the task ends. Existing
 hooks remain available on the Harness.
 
 ### Built-in coding tools
+
+`create_coding_tools(env)` retains its local SDK defaults. Applications that need
+bounded task previews can explicitly pass `preview_bytes=4096` and
+`capture_digest=True`; these are tool options, not hidden requirements on an
+`ExecutionEnv` implementation. Failed Shell calls retain their structured
+`details.exitCode` in error tool results. Custom tools may raise
+`ToolExecutionError(message, result)` to preserve structured failure details;
+ordinary exceptions continue to become text error results.
 
 Pass `builtin_tools=True` to `create_harness(...)` to enable `read`, `write`,
 `edit`, and `bash`. They use the same `AgentTool` contract as custom tools and

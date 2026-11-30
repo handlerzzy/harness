@@ -18,6 +18,7 @@ from .types import (
     AgentMessage,
     AgentToolResult,
     StreamFn,
+    ToolExecutionError,
     context_from_value,
 )
 
@@ -268,8 +269,8 @@ async def _run_loop(
                     next_model = config.model if candidate_model is None else candidate_model
                     next_reasoning = config.reasoning
                     if "thinkingLevel" in snapshot or "thinking_level" in snapshot:
-                        level = snapshot.get("thinkingLevel", snapshot.get("thinking_level"))
-                        next_reasoning = None if level == "off" else level
+                        # Explicit off differs from an omitted provider default.
+                        next_reasoning = snapshot.get("thinkingLevel", snapshot.get("thinking_level"))
                     config = replace(config, model=next_model, reasoning=next_reasoning)
 
             if config.should_stop_after_turn is not None:
@@ -337,7 +338,19 @@ async def _stream_assistant_response(
     terminal_event: dict[str, Any] | None = None
     async for event in response:
         event_type = event.get("type")
-        if event_type == "start":
+        if event_type == "retry":
+            failed = event.get("error")
+            if isinstance(failed, dict):
+                if added_partial:
+                    context.messages[-1] = failed
+                else:
+                    context.messages.append(failed)
+                    await _emit(emit, {"type": "message_start", "message": dict(failed)})
+                await _emit(emit, {"type": "message_end", "message": failed})
+            await _emit(emit, {**event, "type": "model_retry"})
+            partial_message = None
+            added_partial = False
+        elif event_type == "start":
             partial_message = cast(AgentMessage, event["partial"])
             context.messages.append(partial_message)
             added_partial = True
@@ -630,7 +643,7 @@ async def _execute_prepared_tool_call(
             await asyncio.gather(*update_tasks)
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
-        return _create_error_tool_result(str(error)), True
+        return error.result if isinstance(error, ToolExecutionError) else _create_error_tool_result(str(error)), True
     finally:
         accepting_updates = False
 

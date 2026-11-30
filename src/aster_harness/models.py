@@ -22,6 +22,9 @@ class Models:
         timeout_ms: float = 60_000,
         task_budget: Any = None,
         task_agent: str | None = None,
+        stream_max_retries: int = 0,
+        retry_base_delay_ms: float = 100,
+        max_retry_delay_ms: float = 1000,
     ) -> None:
         self._api_key = api_key
         self._http_client = http_client
@@ -30,6 +33,9 @@ class Models:
             "timeoutMs": timeout_ms,
             "taskBudget": task_budget,
             "taskAgent": task_agent,
+            "streamMaxRetries": stream_max_retries,
+            "retryBaseDelayMs": retry_base_delay_ms,
+            "maxRetryDelayMs": max_retry_delay_ms,
         }
 
     def stream_simple(

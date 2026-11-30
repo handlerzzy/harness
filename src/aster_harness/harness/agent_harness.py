@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
@@ -56,6 +57,8 @@ def _clone_stream_options(options: Mapping[str, Any] | None = None) -> dict[str,
         "timeout_ms": "timeoutMs",
         "max_retries": "maxRetries",
         "max_retry_delay_ms": "maxRetryDelayMs",
+        "retry_base_delay_ms": "retryBaseDelayMs",
+        "stream_max_retries": "streamMaxRetries",
         "cache_retention": "cacheRetention",
     }
     result: dict[str, Any] = {}
@@ -76,11 +79,21 @@ def _apply_stream_options_patch(base: Mapping[str, Any], patch: Mapping[str, Any
     result = _clone_stream_options(base)
     if patch is None:
         return result
-    for key in ("transport", "timeoutMs", "maxRetries", "maxRetryDelayMs", "cacheRetention"):
+    for key in (
+        "transport",
+        "timeoutMs",
+        "maxRetries",
+        "maxRetryDelayMs",
+        "retryBaseDelayMs",
+        "streamMaxRetries",
+        "cacheRetention",
+    ):
         snake = {
             "timeoutMs": "timeout_ms",
             "maxRetries": "max_retries",
             "maxRetryDelayMs": "max_retry_delay_ms",
+            "retryBaseDelayMs": "retry_base_delay_ms",
+            "streamMaxRetries": "stream_max_retries",
             "cacheRetention": "cache_retention",
         }.get(key, key)
         if key in patch or snake in patch:
@@ -175,6 +188,9 @@ class AgentHarness:
         self._tools = {str(_field(tool, "name")): tool for tool in tools}
         self._model = options["model"]
         self._compaction_options = dict(options.get("compactionSettings", options.get("compaction_settings")) or {})
+        self._max_repeated_tool_failures = options.get("maxRepeatedToolFailures", 0)
+        if type(self._max_repeated_tool_failures) is not int or self._max_repeated_tool_failures < 0:
+            raise ValueError("maxRepeatedToolFailures must be a non-negative integer")
         thinking_level = options.get("thinkingLevel", options.get("thinking_level"))
         self._thinking_level = "off" if thinking_level is None else thinking_level
         explicit_active = options.get("activeToolNames", options.get("active_tool_names"))
@@ -361,6 +377,8 @@ class AgentHarness:
                 "headers": request_options.get("headers"),
                 "maxRetries": request_options.get("maxRetries"),
                 "maxRetryDelayMs": request_options.get("maxRetryDelayMs"),
+                "retryBaseDelayMs": request_options.get("retryBaseDelayMs"),
+                "streamMaxRetries": request_options.get("streamMaxRetries"),
                 "metadata": request_options.get("metadata"),
                 "onPayload": on_payload,
                 "onResponse": on_response,
@@ -373,7 +391,39 @@ class AgentHarness:
             method = _field(self.models, "stream_simple", "streamSimple")
             if method is None:
                 raise TypeError("models must provide stream_simple() or streamSimple()")
-            return await maybe_await(method(model, context, provider_options))
+
+            async def recover_overflow() -> Any:
+                for attempt in range(2):
+                    response = await maybe_await(method(model, context, provider_options))
+                    overflow = False
+                    async for event in response:
+                        failed = event.get("error")
+                        if (
+                            attempt == 0
+                            and event.get("type") == "error"
+                            and isinstance(failed, dict)
+                            and failed.get("errorCode") == "context_overflow"
+                            and self._compaction_settings()["enabled"]
+                        ):
+                            yield {
+                                "type": "retry",
+                                "retryKind": "compaction",
+                                "attempt": 1,
+                                "delayMs": 0,
+                                "errorCode": "context_overflow",
+                                "error": failed,
+                            }
+                            overflow = True
+                            break
+                        yield event
+                    if not overflow:
+                        return
+                    if signal := stream_options.get("signal"):
+                        signal.throw_if_aborted()
+                    await self._compact_context(automatic=True, request_context=context, reason="overflow")
+                    context["messages"] = convert_to_llm((await self._session.build_context())["messages"])
+
+            return recover_overflow()
 
         return stream
 
@@ -444,6 +494,9 @@ class AgentHarness:
         set_turn_state: Callable[[dict[str, Any]], None],
     ) -> dict[str, Any]:
         turn_state = get_turn_state()
+        last_failure: str | None = None
+        repeated_failures = 0
+        stalled = False
 
         async def transform_context(
             messages: list[AgentMessage], _signal: AbortSignal | None = None
@@ -453,6 +506,8 @@ class AgentHarness:
             return replacement if replacement is not None else messages
 
         async def before_tool_call(payload: dict[str, Any]) -> dict[str, Any] | None:
+            if stalled:
+                return {"block": True, "reason": "Tool execution stopped after repeated identical failures"}
             tool_call = payload["toolCall"]
             result = await self._emit_hook(
                 {
@@ -465,6 +520,7 @@ class AgentHarness:
             return {"block": result.get("block"), "reason": result.get("reason")} if result else None
 
         async def after_tool_call(payload: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal last_failure, repeated_failures, stalled
             tool_call = payload["toolCall"]
             result = payload["result"]
             patch = await self._emit_hook(
@@ -478,6 +534,40 @@ class AgentHarness:
                     "isError": payload["isError"],
                 }
             )
+            if self._max_repeated_tool_failures:
+                details = result.get("details")
+                details = details if isinstance(details, Mapping) else {}
+                digest = details.get("captureSha256") or details.get("sha256")
+                # Artifact IDs, paths and timing change on each invocation. Compare
+                # actual output evidence, not those incidental storage coordinates.
+                failure = {
+                    "output": digest if digest else result.get("content"),
+                    "exitCode": details.get("exitCode"),
+                }
+                fingerprint = (
+                    json.dumps([tool_call["name"], payload["args"], failure], sort_keys=True, default=str)
+                    if payload["isError"]
+                    else None
+                )
+                repeated_failures = repeated_failures + 1 if fingerprint and fingerprint == last_failure else 1
+                last_failure = fingerprint
+                if fingerprint and repeated_failures >= self._max_repeated_tool_failures:
+                    stalled = True
+                    reason = "Stopped after repeated identical tool failures; no progress was observed."
+                    await self._emit_own(
+                        {
+                            "type": "loop_stalled",
+                            "reason": reason,
+                            "toolName": tool_call["name"],
+                            "repetitions": repeated_failures,
+                        }
+                    )
+                    return {
+                        **(patch or {}),
+                        "terminate": True,
+                        "isError": True,
+                        "content": [*(result.get("content") or []), {"type": "text", "text": reason}],
+                    }
             if not patch:
                 return None
             return {
@@ -499,12 +589,13 @@ class AgentHarness:
 
         return {
             "model": turn_state["model"],
-            "reasoning": None if turn_state["thinkingLevel"] == "off" else turn_state["thinkingLevel"],
+            "reasoning": turn_state["thinkingLevel"],
             "convertToLlm": convert_to_llm,
             "transformContext": transform_context,
             "beforeToolCall": before_tool_call,
             "afterToolCall": after_tool_call,
             "prepareNextTurn": prepare_next_turn,
+            "shouldStopAfterTurn": lambda _context: stalled,
             "getSteeringMessages": lambda: self._drain_queued_messages(self._steer_queue, self._steering_queue_mode),
             "getFollowUpMessages": lambda: self._drain_queued_messages(
                 self._follow_up_queue, self._follow_up_queue_mode
@@ -794,9 +885,10 @@ class AgentHarness:
         automatic: bool = False,
         request_context: Mapping[str, Any] | None = None,
         usage: Mapping[str, Any] | None = None,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         controller = self._run_abort_controller or AbortController()
-        reason = "threshold" if automatic else "manual"
+        reason = reason or ("threshold" if automatic else "manual")
         await self._emit_own({"type": "compaction_start", "reason": reason})
         try:
             if self._model is None:
@@ -841,6 +933,7 @@ class AgentHarness:
                     custom_instructions,
                     controller.signal,
                     self._thinking_level,
+                    request_context=request_context,
                 )
                 if not result["ok"]:
                     raise result["error"]

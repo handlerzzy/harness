@@ -30,6 +30,14 @@ class AgentToolResult(TypedDict, total=False):
     terminate: bool
 
 
+class ToolExecutionError(RuntimeError):
+    """A failed tool execution with authoritative structured result details."""
+
+    def __init__(self, message: str, result: AgentToolResult) -> None:
+        super().__init__(message)
+        self.result = result
+
+
 AgentToolUpdateCallback: TypeAlias = Callable[[AgentToolResult], object]
 ToolExecutor: TypeAlias = Callable[
     [str, Any, AbortSignal | None, AgentToolUpdateCallback | None],

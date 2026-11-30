@@ -390,7 +390,9 @@ async def test_retry_exhaustion_and_permanent_errors_settle_stream_and_result(
 
     assert result["stopReason"] == "error"
     assert result["errorMessage"]
-    assert events == [{"type": "error", "reason": "error", "error": result}]
+    assert events[-1] == {"type": "error", "reason": "error", "error": result}
+    assert [event["attempt"] for event in events[:-1]] == list(range(1, attempts))
+    assert all(event["type"] == "retry" and event["retryKind"] == "request" for event in events[:-1])
     assert len(requests) == attempts
     if failure == "stall":
         assert len(released) == attempts

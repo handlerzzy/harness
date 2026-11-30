@@ -278,9 +278,15 @@ async def test_interrupted_history_fills_only_missing_results_without_replaying_
         {
             "role": "tool",
             "tool_call_id": "first",
-            "content": "recorded first" if after_side_effect else "No result provided",
+            "content": "recorded first"
+            if after_side_effect
+            else "TOOL_OUTCOME_UNKNOWN: no recorded result; inspect actual state before repeating this action.",
         },
-        {"role": "tool", "tool_call_id": "second", "content": "No result provided"},
+        {
+            "role": "tool",
+            "tool_call_id": "second",
+            "content": "TOOL_OUTCOME_UNKNOWN: no recorded result; inspect actual state before repeating this action.",
+        },
     ]
     if after_side_effect:
         assert path.read_text() == "first:first\nsecond:second\n"

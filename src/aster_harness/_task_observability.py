@@ -145,6 +145,14 @@ class LangfuseExporter:
             meta["reason"] = reason
         if type(inner.get("isError")) is bool:
             meta["is_error"] = inner["isError"]
+        approval_wait = event.get("approval_wait_seconds")
+        if (
+            isinstance(approval_wait, (int, float))
+            and not isinstance(approval_wait, bool)
+            and math.isfinite(approval_wait)
+            and approval_wait >= 0
+        ):
+            meta["approval_wait_seconds"] = approval_wait
         budget = event.get("budget")
         if isinstance(budget, dict):
             for key in (
@@ -157,6 +165,9 @@ class LangfuseExporter:
                 "estimated_tokens",
                 "unknown_attempts",
                 "inflight_attempts",
+                "cache_read_tokens",
+                "cache_miss_tokens",
+                "cache_usage_attempts",
             ):
                 value = budget.get(key)
                 if type(value) is int and 0 <= value < 2**63:
@@ -179,6 +190,15 @@ class LangfuseExporter:
             meta["tool_name"] = tool
         message_value = inner.get("message")
         message: dict[str, Any] = message_value if isinstance(message_value, dict) else {}
+        for timing in ("durationMs", "timeToFirstTokenMs"):
+            value = message.get(timing)
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and 0 <= value < 2**63
+            ):
+                meta[timing] = value
         role_value = message.get("role")
         role = role_value if isinstance(role_value, str) else ""
         model_stop = message.get("stopReason")

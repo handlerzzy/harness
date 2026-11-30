@@ -11,9 +11,10 @@ from .coding_tools import create_coding_tools
 from .harness.agent_harness import AgentHarness
 from .harness.env import NodeExecutionEnv
 from .harness.session import InMemorySessionRepo, InMemorySessionStorage, JsonlSessionRepo, Session
+from .harness.system_prompt import build_coding_system_prompt
 from .harness.types import PromptTemplate, Skill
 from .models import Models
-from .types import AgentTool
+from .types import AgentTool, ThinkingLevel
 
 
 async def create_session(*, cwd: str | Path, sessions_root: str | Path | None = None) -> Session:
@@ -58,25 +59,39 @@ def create_harness(
     skills: Sequence[Skill | Mapping[str, Any]] | None = None,
     prompt_templates: Sequence[PromptTemplate | Mapping[str, Any]] | None = None,
     compaction_settings: Mapping[str, Any] | None = None,
+    provider: str = "openai-compatible",
+    thinking_level: ThinkingLevel = "off",
+    coding_prompt: bool = False,
+    stream_max_retries: int = 0,
+    max_repeated_tool_failures: int = 0,
 ) -> AgentHarness:
     """Assemble the SDK with an explicit Session and loaded resources.
 
     Opt into read/write/edit/bash with builtin_tools=True. Skills and templates
     are invoked with Harness.skill and Harness.prompt_from_template; this
-    function does not discover resources or change the supplied system prompt.
+    function does not discover resources. coding_prompt opts into stable coding
+    rules and a skill catalog appended to the supplied system prompt.
     """
     env = NodeExecutionEnv({"cwd": str(Path(cwd).resolve())})
     configured_tools = [*(create_coding_tools(env) if builtin_tools else []), *(tools or [])]
     names = [tool.name if isinstance(tool, AgentTool) else tool["name"] for tool in configured_tools]
     if len(names) != len(set(names)):
         raise ValueError("Tool names must be unique, including built-in tools")
+    if coding_prompt:
+        system_prompt = build_coding_system_prompt(system_prompt, configured_tools, list(skills or []))
     return AgentHarness(
         {
-            "models": Models(api_key=api_key, http_client=http_client, temperature=temperature, timeout_ms=timeout_ms),
+            "models": Models(
+                api_key=api_key,
+                http_client=http_client,
+                temperature=temperature,
+                timeout_ms=timeout_ms,
+                stream_max_retries=stream_max_retries,
+            ),
             "model": {
                 "id": model_id,
                 "api": "openai-completions",
-                "provider": "openai-compatible",
+                "provider": provider,
                 "baseUrl": base_url,
                 "contextWindow": context_window,
                 "maxTokens": max_tokens,
@@ -84,8 +99,10 @@ def create_harness(
             "env": env,
             "session": session if session is not None else Session(InMemorySessionStorage()),
             "systemPrompt": system_prompt,
+            "thinkingLevel": thinking_level,
             "tools": configured_tools,
             "compactionSettings": dict(compaction_settings or {}),
+            "maxRepeatedToolFailures": max_repeated_tool_failures,
             "resources": {
                 "skills": [dict(skill) if isinstance(skill, Mapping) else skill for skill in skills or []],
                 "promptTemplates": [

@@ -29,21 +29,25 @@ class TaskBudget:
         self.unknown_attempts = 0
         self.inflight_attempts = 0
         self.inflight_tokens = 0
+        self.cache_read_tokens = 0
+        self.cache_miss_tokens = 0
+        self.cache_usage_attempts = 0
 
     def reserve(self, payload: dict[str, Any]) -> tuple[int, int]:
         if self.stopped:
             raise BudgetExhausted("task stopped")
         # UTF-8 bytes are a conservative, reproducible proxy; this is not billing.
+        output_key = "max_tokens" if "max_tokens" in payload else "max_completion_tokens"
         input_tokens = len(
-            json.dumps({k: v for k, v in payload.items() if k != "max_completion_tokens"}, ensure_ascii=False).encode()
+            json.dumps({k: v for k, v in payload.items() if k != output_key}, ensure_ascii=False).encode()
         )
         available = self.max_tokens - self.charged
         context_estimate = (input_tokens + 3) // 4
-        output = min(int(payload["max_completion_tokens"]), available - input_tokens, self.context - context_estimate)
+        output = min(int(payload[output_key]), available - input_tokens, self.context - context_estimate)
         if self.attempts >= self.max_attempts or output < 1:
             self.on_stop()
             raise BudgetExhausted("task model budget exhausted")
-        payload["max_completion_tokens"] = output
+        payload[output_key] = output
         self.attempts += 1
         self.charged += input_tokens + output
         self.inflight_attempts += 1
@@ -64,6 +68,10 @@ class TaskBudget:
         if input_known and isinstance(raw_input, int) and isinstance(cached, int):
             self.known_input += raw_input + cached
             self.charged += raw_input + cached
+            if usage is not None and "cacheRead" in usage:
+                self.cache_read_tokens += cached
+                self.cache_miss_tokens += raw_input
+                self.cache_usage_attempts += 1
         else:
             self.estimated_tokens += estimated_input
             self.charged += estimated_input
@@ -88,4 +96,23 @@ class TaskBudget:
             "estimated_tokens": self.estimated_tokens + self.inflight_tokens,
             "unknown_attempts": self.unknown_attempts + self.inflight_attempts,
             "inflight_attempts": self.inflight_attempts,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_miss_tokens": self.cache_miss_tokens,
+            "cache_usage_attempts": self.cache_usage_attempts,
         }
+
+
+def cache_statistics(budget: dict[str, int]) -> dict[str, Any]:
+    """Token-weighted cache ratio over reported usage; missing usage stays visible."""
+    cached = budget.get("cache_read_tokens", 0)
+    missed = budget.get("cache_miss_tokens", 0)
+    measured = cached + missed
+    attempts = budget.get("cache_usage_attempts", 0)
+    return {
+        "read_tokens": cached,
+        "miss_tokens": missed,
+        "hit_ratio": cached / measured if measured else None,
+        "reported_attempts": attempts,
+        "unreported_attempts": max(0, budget.get("attempts", 0) - attempts),
+        "known_input_without_cache_usage": max(0, budget.get("known_input_tokens", 0) - measured),
+    }

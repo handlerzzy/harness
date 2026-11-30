@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ._task_budget import cache_statistics
 from .independent_acceptance import Acceptance, accept_patch
 from .repository_task import TaskConfig, _redact, start_task
 
@@ -52,6 +53,8 @@ def _limits(config: TaskConfig) -> dict[str, Any]:
         "token_budget": config.token_budget,
         "context_window": config.context_window,
         "max_tokens": config.max_tokens,
+        "provider": config.provider,
+        "thinking_level": config.thinking_level,
     }
 
 
@@ -92,6 +95,8 @@ def _record_initial_failure(
                 "estimated_tokens": 0,
                 "unknown_attempts": 0,
             },
+            "approval_wait_seconds": 0.0,
+            "cache": cache_statistics({}),
             "elapsed_seconds": time.monotonic() - started,
             "estimated_cost": None,
         },
@@ -110,6 +115,7 @@ async def evaluate(
     input_price_per_million: float | None = None,
     output_price_per_million: float | None = None,
     currency: str | None = None,
+    cached_input_price_per_million: float | None = None,
 ) -> dict[str, Any]:
     """Run one attempt with a host-supplied rule outside the task copy.
 
@@ -179,7 +185,9 @@ async def evaluate(
         if cancelled:
             acceptance = Acceptance("not_run", "attempt_cancelled")
         else:
-            checking = asyncio.create_task(asyncio.to_thread(accept_patch, baseline, patch, rule, config.image))
+            checking = asyncio.create_task(
+                asyncio.to_thread(accept_patch, baseline, patch, rule, config.image if config.image is not None else "")
+            )
             try:
                 acceptance = await asyncio.shield(checking)
             except asyncio.CancelledError:
@@ -204,6 +212,11 @@ async def evaluate(
                 result.budget.get("known_input_tokens", 0) * input_price_per_million
                 + result.budget.get("known_output_tokens", 0) * output_price_per_million
             ) / 1_000_000
+            if cached_input_price_per_million is not None:
+                known_cost += (
+                    result.budget.get("cache_read_tokens", 0)
+                    * (cached_input_price_per_million - input_price_per_million)
+                ) / 1_000_000
         report: dict[str, Any] = {
             "mode": mode,
             "task_name": task_name,
@@ -225,13 +238,21 @@ async def evaluate(
             "model": {"id": config.model_id, "base_url": config.base_url},
             "limits": _limits(config),
             "budget": result.budget,
+            "cache": cache_statistics(result.budget),
             "elapsed_seconds": time.monotonic() - started,
+            "approval_wait_seconds": result.approval_wait_seconds,
             "estimated_cost": known_cost,
             "estimated_cost_currency": currency,
+            "pricing": {
+                "input_per_million": input_price_per_million,
+                "cached_input_per_million": cached_input_price_per_million,
+                "output_per_million": output_price_per_million,
+                "currency": currency,
+            },
             "estimated_cost_reason": (
                 "provider pricing not configured"
                 if known_cost is None
-                else "known usage only; unknown or estimated usage is excluded"
+                else "known usage only; unknown usage is excluded; input without cache details uses the input price"
             ),
         }
         report = _redact(report, config.api_key)

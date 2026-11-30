@@ -6,6 +6,7 @@ from typing import Any, TypeAlias, cast
 
 from ..._utils import get_any_field, js_json_stringify, js_utf16_length, maybe_await, now_ms
 from ...abort import AbortSignal
+from ...providers._deepseek import is_deepseek
 from ...types import AgentMessage
 from ..messages import (
     convert_to_llm,
@@ -13,7 +14,7 @@ from ..messages import (
     create_compaction_summary_message,
     create_custom_message,
 )
-from ..session.session import build_session_context
+from ..session.session import build_context_entries, build_session_context
 from ..types import CompactionError, Result, SessionTreeEntry, err, ok
 from .utils import (
     FileOperations,
@@ -127,8 +128,9 @@ def estimate_tokens(message: AgentMessage) -> int:
             elif block.get("type") == "thinking":
                 chars += js_utf16_length(str(block.get("thinking", "")))
             elif block.get("type") == "toolCall":
-                chars += js_utf16_length(str(block.get("name", ""))) + js_utf16_length(
-                    _safe_json_stringify(block.get("arguments"))
+                chars += js_utf16_length(str(block.get("name", ""))) + max(
+                    js_utf16_length(_safe_json_stringify(block.get("arguments"))),
+                    js_utf16_length(str(block.get("argumentsJson", ""))),
                 )
     elif role in {"custom", "toolResult"}:
         chars = _content_chars(message.get("content", ""))
@@ -342,7 +344,12 @@ Be concise. Focus on what's needed to understand the kept suffix."""
 
 async def _complete_simple(models: Any, model: Any, context: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
     window = int(_model_value(model, "context_window", "contextWindow", 0))
-    if window and estimate_request_context(context)["tokens"] + options["maxTokens"] > window:
+    # Replayed usage describes the original request, not this shortened prefix.
+    estimate_context = {
+        **context,
+        "messages": [{k: v for k, v in m.items() if k != "usage"} for m in context["messages"]],
+    }
+    if window and estimate_request_context(estimate_context)["tokens"] + options["maxTokens"] > window:
         raise CompactionError("context_overflow", "Summarization request exceeds the model input budget")
     method = get_any_field(models, "complete_simple", "completeSimple")
     if method is None:
@@ -387,7 +394,9 @@ async def generate_summary(
     prompt += base_prompt
     messages = [{"role": "user", "content": [{"type": "text", "text": prompt}], "timestamp": now_ms()}]
     options: dict[str, Any] = {"maxTokens": int(max_tokens), "signal": signal}
-    if _model_value(model, "reasoning", "reasoning", False) and thinking_level and thinking_level != "off":
+    if isinstance(model, Mapping) and is_deepseek(model):
+        options["reasoning"] = thinking_level or "off"
+    elif _model_value(model, "reasoning", "reasoning", False) and thinking_level and thinking_level != "off":
         options["reasoning"] = thinking_level
     response = await _complete_simple(
         models, model, {"systemPrompt": SUMMARIZATION_SYSTEM_PROMPT, "messages": messages}, options
@@ -460,6 +469,16 @@ def prepare_compaction(
     file_ops = _extract_file_operations(messages_to_summarize, path_entries, previous_index)
     for message in prefix_messages:
         extract_file_ops_from_message(message, file_ops)
+    summary_prefix: list[AgentMessage] = []
+    pinned_tokens = 0
+    for entry in build_context_entries(path_entries):
+        if entry.get("id") == kept_entry["id"]:
+            break
+        message = _entry_message(entry)
+        if message is not None:
+            summary_prefix.append(message)
+            if entry.get("type") == "custom_message" and entry.get("customType") == "repository_instructions":
+                pinned_tokens += estimate_tokens(convert_to_llm([message])[0])
     return ok(
         {
             "firstKeptEntryId": kept_entry["id"],
@@ -470,6 +489,8 @@ def prepare_compaction(
             "previousSummary": previous_summary,
             "fileOps": file_ops,
             "settings": settings,
+            "summaryPrefix": convert_to_llm(summary_prefix),
+            "pinnedTokens": pinned_tokens,
         }
     )
 
@@ -493,7 +514,9 @@ async def _generate_turn_prefix_summary(
         "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}], "timestamp": now_ms()}],
     }
     options: dict[str, Any] = {"maxTokens": int(max_tokens), "signal": signal}
-    if _model_value(model, "reasoning", "reasoning", False) and thinking_level and thinking_level != "off":
+    if isinstance(model, Mapping) and is_deepseek(model):
+        options["reasoning"] = thinking_level or "off"
+    elif _model_value(model, "reasoning", "reasoning", False) and thinking_level and thinking_level != "off":
         options["reasoning"] = thinking_level
     response = await _complete_simple(models, model, context, options)
     return _summary_text(response, "Turn prefix summarization")
@@ -506,6 +529,7 @@ async def compact(
     custom_instructions: str | None = None,
     signal: AbortSignal | None = None,
     thinking_level: str | None = None,
+    request_context: Mapping[str, Any] | None = None,
 ) -> Result[dict[str, Any], CompactionError]:
     kept_id = preparation.get("firstKeptEntryId")
     if not kept_id:
@@ -514,7 +538,47 @@ async def compact(
     reserve = int(_setting(settings, "reserve_tokens", "reserveTokens"))
     history = preparation["messagesToSummarize"]
     prefix = preparation["turnPrefixMessages"]
-    if preparation["isSplitTurn"] and prefix:
+    summary_prefix = preparation.get("summaryPrefix") or []
+    reuse_prefix = (
+        isinstance(model, Mapping)
+        and is_deepseek(model)
+        and request_context is not None
+        and bool(summary_prefix)
+        and summary_prefix == request_context.get("messages", [])[: len(summary_prefix)]
+    )
+    summary_details: dict[str, Any] = {}
+    if reuse_prefix:
+        assert request_context is not None
+        instruction = (
+            "Create a context checkpoint for the conversation above. Summarize only; do not continue the task or call tools. "
+            "Update any earlier checkpoint using the newer facts. The recent suffix of the conversation will be retained separately.\n\n"
+            + SUMMARIZATION_PROMPT
+            + "\nPreserve exact evidence_ref identifiers, byte ranges, snapshot versions, test results and unresolved failures needed to resume."
+            + " Repository instructions are retained separately; do not repeat their full text in the checkpoint."
+        )
+        if custom_instructions:
+            instruction += "\nAdditional focus: " + custom_instructions
+        context = {
+            "systemPrompt": request_context.get("systemPrompt", ""),
+            "tools": request_context.get("tools", []),
+            "messages": [
+                *summary_prefix,
+                {"role": "user", "content": [{"type": "text", "text": instruction}], "timestamp": now_ms()},
+            ],
+        }
+        options = {
+            "maxTokens": min(math.floor(0.8 * reserve), int(_model_value(model, "max_tokens", "maxTokens", reserve))),
+            "signal": signal,
+            "reasoning": thinking_level or "off",
+            "toolChoice": "none",
+        }
+        response = await _complete_simple(models, model, context, options)
+        result = _summary_text(response, "Summarization")
+        if not result["ok"]:
+            return err(result["error"])
+        summary = result["value"]
+        summary_details = {"summaryStrategy": "prefix", "summaryUsage": response.get("usage")}
+    elif preparation["isSplitTurn"] and prefix:
         history_result = (
             await generate_summary(
                 history,
@@ -551,12 +615,17 @@ async def compact(
         summary = result["value"]
     files = compute_file_lists(preparation["fileOps"])
     summary += format_file_operations(files["readFiles"], files["modifiedFiles"])
+    if reuse_prefix:
+        before = sum(estimate_tokens(message) for message in summary_prefix) - preparation.get("pinnedTokens", 0)
+        after = estimate_tokens(convert_to_llm([{"role": "compactionSummary", "summary": summary, "timestamp": 0}])[0])
+        if after >= before:
+            return err(CompactionError("summarization_failed", "Summary did not reduce the replaced context"))
     return ok(
         {
             "summary": summary,
             "firstKeptEntryId": kept_id,
             "tokensBefore": preparation["tokensBefore"],
-            "details": files,
+            "details": {**files, **summary_details},
         }
     )
 

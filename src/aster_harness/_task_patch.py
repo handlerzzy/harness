@@ -11,6 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from ._task_archive import extract_task_archive
+
 
 def create_patch(baseline: Path, workspace: Path, destination: Path, limit: int) -> str:
     with tempfile.TemporaryDirectory(prefix="aster-patch-") as temporary:
@@ -18,7 +20,7 @@ def create_patch(baseline: Path, workspace: Path, destination: Path, limit: int)
         original = root / "baseline"
         original.mkdir()
         with tarfile.open(baseline) as archive:
-            archive.extractall(original, filter="data")
+            extract_task_archive(archive, original)
         for tree in (original, workspace):
             for directory, dirs, files in os.walk(tree, followlinks=False):
                 if ".git" in dirs or ".git" in files:

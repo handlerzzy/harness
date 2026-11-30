@@ -245,8 +245,6 @@ async def run_docker(
 
 
 class DockerTaskEnv:
-    task_capture_digest = True
-    task_preview_bytes = 4096
     cwd = "/workspace"
 
     def __init__(
@@ -262,6 +260,10 @@ class DockerTaskEnv:
         self.fatal_error: str | None = None
         self._stop_lock = asyncio.Lock()
         self._stopped = False
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
 
     async def stop(self) -> None:
         async with self._stop_lock:

@@ -8,43 +8,59 @@ from .abort import AbortSignal
 from .harness.types import ExecutionEnv, get_or_throw
 from .harness.utils.shell_output import execute_shell_with_capture
 from .harness.utils.truncate import truncate_head
-from .types import AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutor
+from .types import AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutionError, ToolExecutor
 
 
 def _result(text: str, **details: Any) -> AgentToolResult:
     return {"content": [{"type": "text", "text": text}], "details": details}
 
 
-class ShellCommandError(RuntimeError):
+class ShellCommandError(ToolExecutionError):
     def __init__(self, message: str, capture: dict[str, Any]) -> None:
-        super().__init__(message)
+        super().__init__(message, _result(message, **capture))
         self.capture = capture
 
 
-def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
+def create_coding_tools(
+    env: ExecutionEnv, *, preview_bytes: int | None = None, capture_digest: bool = False
+) -> list[AgentTool]:
     """Create text read/write/edit and bash tools using the supplied execution environment."""
+    if preview_bytes is not None and (type(preview_bytes) is not int or preview_bytes <= 0):
+        raise ValueError("preview_bytes must be a positive integer")
     mutation_lock = asyncio.Lock()
 
     async def read(
         _call_id: str, args: Any, signal: AbortSignal | None, _on_update: AgentToolUpdateCallback | None
     ) -> AgentToolResult:
-        preview_bytes = getattr(env, "task_preview_bytes", None)
         if preview_bytes:
             raw = get_or_throw(await env.read_binary_file(args["path"], signal))
             text = raw.decode("utf-8", errors="replace")
         else:
             raw = None
             text = get_or_throw(await env.read_text_file(args["path"], signal))
+        offset = args.get("offset", 1)
+        limit = args.get("limit")
+        lines = text.splitlines(keepends=True)
+        if offset > max(1, len(lines)):
+            raise ValueError(f"offset {offset} is beyond the end of the file ({len(lines)} lines)")
+        selected = lines[offset - 1 : offset - 1 + limit] if limit is not None else lines[offset - 1 :]
+        text = "".join(selected)
         truncated = truncate_head(text, {"maxBytes": preview_bytes} if preview_bytes else None)
         if truncated["truncated"]:
             if preview_bytes and not truncated["content"]:
                 truncated["content"] = text.encode()[:preview_bytes].decode("utf-8", errors="replace")
             path = get_or_throw(await env.absolute_path(args["path"], signal))
             return _result(
-                truncated["content"] + f"\n\n[Output truncated. Full output: {path}]",
+                truncated["content"]
+                + f"\n\n[Output truncated. Full output: {path}. Use offset/limit to read other lines.]",
                 truncated=True,
                 fullOutputPath=path,
                 **({"captureSha256": hashlib.sha256(raw).hexdigest()} if raw is not None else {}),
+            )
+        next_offset = offset + len(selected)
+        if next_offset <= len(lines):
+            text += (
+                f"\n\n[Showing lines {offset}-{next_offset - 1} of {len(lines)}. Continue with offset={next_offset}.]"
             )
         return _result(text)
 
@@ -82,11 +98,7 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
                     "timeout": args.get("timeout"),
                     "abortSignal": signal,
                     "signalExitCode": True,
-                    **(
-                        {"captureDigest": True, "maxCaptureBytes": getattr(env, "task_preview_bytes", 4096)}
-                        if getattr(env, "task_capture_digest", False)
-                        else {}
-                    ),
+                    **({"captureDigest": True, "maxCaptureBytes": preview_bytes or 4096} if capture_digest else {}),
                 },
             )
         )
@@ -122,8 +134,8 @@ def create_coding_tools(env: ExecutionEnv) -> list[AgentTool]:
     return [
         tool(
             "read",
-            "Read a UTF-8 text file. Long output is truncated with the full file path.",
-            {"path": path},
+            "Read a UTF-8 text file. Optional offset (1-based line) and limit select a page. Long output is truncated with the full file path.",
+            {"path": path, "offset": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1}},
             ["path"],
             read,
         ),

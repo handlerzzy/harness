@@ -19,6 +19,8 @@
 
 当前 SDK 默认使用内存 Session，也可通过 `create_session(cwd=".", sessions_root=".sessions")` 新建自动保存的 JSONL 会话，再用 `open_session(path)` 显式打开并继续提问。可用 `await harness.compact()` 手动压缩；SDK 默认也会在请求前按显式模型限制检查并自动压缩，缺少 usage 时使用估算。摘要和近期消息进入后续请求及重新打开的 Session；失败或压缩后仍超限会明确结束。策略默认值与配置见 [上下文压缩](docs/sdk.md#上下文压缩)。当前直接接入的模型协议为 Chat Completions，其他协议可通过模型层扩展。
 
+DeepSeek 请求支持显式 thinking、缓存字段归一和历史参数原文回放；仓库任务使用稳定编码提示词、有预算的根目录 AGENTS.md 上下文和可复用前缀的摘要请求。SDK 可用 `coding_prompt=True` 启用编码规程与技能目录。配置变化、缓存覆盖率与评测口径见[上下文工程与 DeepSeek 评测](docs/context-engineering.md)。
+
 ## 快速开始
 
 需要 **Python 3.11+**。在仓库根目录安装：
@@ -95,6 +97,12 @@ Python 应用可向 `TaskConfig` 传入 `policy="interactive"` 和异步 `approv
 子调查完成后，主 Agent 的写入、编辑及任意 Shell 操作会保守地要求先以 `verify_evidence` 读取每个子 Agent 实际读取过的路径。该工具返回当前文件内容，或明确标记文件不存在或不是普通文件；实际写入前会再次核对当前状态。任何写操作后都须重新验证，避免推测 Shell 命令的影响范围。`verify_evidence` 遵守配置的 read 审批策略。父子请求、重试、压缩和 Session 存储共享任务预算；取消会停止子工作并等待清理。子结果在限制内保存到 `child-results.jsonl`，保存失败通过任务结果和子完成事件明确报告。子结果作为不可信证据，不能替代审批或独立验收。
 
 报告分别记录 Agent 终止原因、普通 Shell 命令结果和产物可用性；`--verify` 指定任务副本中的普通验证命令，其通过不代表独立验收通过。CLI 在任务完成、补丁非空且完整、Session 完整、验证命令及所有其他命令成功时返回 0；取消返回 130，其余情况返回非零值。产物保留在本地，可能包含仓库内容和任务输出，应按本地数据管理。
+
+任务默认允许额外 2 次流式响应恢复和最多 2 轮验证修复，可通过 `--stream-max-retries`、`--max-verification-repairs` 配置为 0 关闭。失败响应单独保存，后续尝试重新开始，不拼接残片或重放已完成工具。验证命令非零退出时，宿主把有界失败证据交回 Agent 修复，再运行同一验证命令；最终验证失败会将任务标为失败。修复期间没有修改尝试且验证证据不变时提前停止。审批拒绝、执行环境故障、取消和预算耗尽不会触发修复；所有恢复继续共享原有请求、token 和时间预算。
+
+任务默认在连续 3 次相同工具执行失败后停止，可通过 `--max-repeated-tool-failures` 调整（0 关闭）；成功结果会重置计数。请求退避带抖动并支持有上限的 Retry-After，重试、压缩恢复和验证修复事件写入轨迹。CLI 以最终验证结果判断修复是否成功，仍保留之前失败的验证记录。该机制限于当前进程，不自动重启任务或重放结果未知的工具。
+
+每个子 Agent 的 Session 单独保存到任务目录的 `child-sessions`，`report.json` 中的 `child_sessions` 关联 Agent、父 Agent、运行和文件路径；保存失败会明确记录错误。主子 Session 共用存储额度，子 Session 同样可能包含原始内容。任务及评估报告的 `approval_wait_seconds` 单列审批等待总秒数，授权决定记录每次等待，事件包含时间戳和任务内经过时间；自主模式没有审批等待时为零。
 
 发行安装、可复现演示、实测安全证据和限制见 [发行验收与安全证据](docs/release-acceptance.md)。
 
@@ -235,3 +243,5 @@ uv build
 默认仅导出事件类型、随机任务/Agent/run 标识、有限的数值预算和允许的状态等元数据，不发送提示词、代码、命令、工具输出或自由文本错误。模型提供的工具调用 ID 通过 SHA-256 摘要关联，避免其携带的自由文本泄露。`--langfuse-raw-content` 会显式允许上传经过凭据筛选的事件内容；请仅在信任接收平台时使用。该选项不上传本地 Session 或产物文件，也不删除它们。
 
 SDK 可通过 `TaskConfig(observability=LangfuseConfig(...))` 启用，`LangfuseConfig` 的 `include_raw_content` 默认为 `False`；运行中可调用 `task.observability_status()` 查看计数，结果对象同样包含计数及 `agent_id`、`run_id`。传入自定义 `http_client` 时由调用方负责关闭。原文过滤会移除配置的模型与 Langfuse 凭据、敏感字段和错误字段，但原文中仍可能包含其他机密，应谨慎启用。
+
+本地通用 worker 的默认入口、权限与产物说明见 [Local repository workers](docs/local-workers.md)。显式传入固定 Docker image 仍选择原有容器流程。

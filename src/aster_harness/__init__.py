@@ -52,6 +52,7 @@ from .types import (
     ShouldStopAfterTurnContext,
     StreamFn,
     ThinkingLevel,
+    ToolExecutionError,
     ToolExecutionMode,
 )
 
@@ -93,6 +94,7 @@ __all__ = [
     "TaskConfig",
     "TaskResult",
     "ThinkingLevel",
+    "ToolExecutionError",
     "ToolExecutionMode",
     "agentLoop",
     "agentLoopContinue",

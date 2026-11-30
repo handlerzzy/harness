@@ -14,6 +14,7 @@ import httpx
 from .evaluation import evaluate
 from .evaluation_replay import Replay, ReplayCall
 from .repository_task import TaskConfig
+from .types import ThinkingLevel
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -47,6 +48,8 @@ async def run(args: argparse.Namespace) -> int:
                 model_id=model,
                 context_window=args.context_window,
                 max_tokens=args.max_tokens,
+                provider=args.provider,
+                thinking_level=cast(ThinkingLevel, args.thinking_level),
                 max_model_attempts=args.max_model_attempts,
                 token_budget=args.token_budget,
                 collaboration=not args.no_collaboration,
@@ -59,6 +62,7 @@ async def run(args: argparse.Namespace) -> int:
             input_price_per_million=args.input_price_per_million,
             output_price_per_million=args.output_price_per_million,
             currency=args.currency,
+            cached_input_price_per_million=args.cached_input_price_per_million,
         )
     finally:
         if client:
@@ -82,12 +86,17 @@ def main() -> int:
     parser.add_argument("--image")
     parser.add_argument("--base-url")
     parser.add_argument("--model")
+    parser.add_argument("--provider", default="openai-compatible")
+    parser.add_argument(
+        "--thinking-level", choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"), default="high"
+    )
     parser.add_argument("--context-window", type=int, default=8192)
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--max-model-attempts", type=int, default=40)
     parser.add_argument("--token-budget", type=int, default=200_000)
     parser.add_argument("--no-collaboration", action="store_true")
     parser.add_argument("--input-price-per-million", type=float)
+    parser.add_argument("--cached-input-price-per-million", type=float)
     parser.add_argument("--output-price-per-million", type=float)
     parser.add_argument("--currency")
     args = parser.parse_args()
@@ -96,6 +105,9 @@ def main() -> int:
         parser.error("provide both token prices and a currency together")
     if any(value is not None and (not 0 <= value < float("inf")) for value in prices[:2]):
         parser.error("token prices must be finite nonnegative numbers")
+    cached_price = args.cached_input_price_per_million
+    if cached_price is not None and (args.input_price_per_million is None or not 0 <= cached_price < float("inf")):
+        parser.error("cached input price requires configured prices and must be finite and nonnegative")
     try:
         return asyncio.run(run(args))
     except (OSError, ValueError, KeyError, TypeError) as exc:

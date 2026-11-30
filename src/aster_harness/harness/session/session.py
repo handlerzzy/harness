@@ -47,7 +47,18 @@ def default_context_entry_transform(path_entries: Sequence[SessionTreeEntry]) ->
         for index, entry in enumerate(path_entries)
         if entry.get("type") == "compaction" and entry.get("id") == compaction.get("id")
     )
-    entries = [compaction]
+    first_kept_index = next(
+        (index for index, entry in enumerate(path_entries) if entry.get("id") == compaction.get("firstKeptEntryId")),
+        compaction_index,
+    )
+    # Application-owned repository rules survive lossy checkpoints verbatim.
+    # Keep them before the checkpoint to preserve the stable leading prefix.
+    pinned = [
+        entry
+        for entry in path_entries[:first_kept_index]
+        if entry.get("type") == "custom_message" and entry.get("customType") == "repository_instructions"
+    ][-1:]
+    entries = [*pinned, compaction]
     found_first_kept = False
     for entry in path_entries[:compaction_index]:
         if entry.get("id") == compaction.get("firstKeptEntryId"):

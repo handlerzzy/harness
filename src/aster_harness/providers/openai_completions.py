@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import math
+import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
@@ -12,8 +13,22 @@ import httpx
 from .._utils import get_field, maybe_await, now_ms
 from ..event_stream import AssistantMessageEventStream
 from ..types import Model
+from ._deepseek import is_deepseek, thinking_options
+from ._recovery import TRANSIENT_STATUSES, ProviderFailure, failure_info, provider_failure, retry_delay_ms
 
-_TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+def _arguments(call: Mapping[str, Any]) -> str:
+    raw = call.get("argumentsJson")
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw, parse_constant=_reject_json_constant)
+            if json.dumps(parsed, sort_keys=True, ensure_ascii=False) == json.dumps(
+                call["arguments"], sort_keys=True, ensure_ascii=False
+            ):
+                return raw
+        except (ValueError, TypeError):
+            pass
+    return json.dumps(call["arguments"], ensure_ascii=False)
 
 
 def _text(content: Any, *, assistant: bool = False, separator: str = "") -> str:
@@ -26,6 +41,7 @@ def _text(content: Any, *, assistant: bool = False, separator: str = "") -> str:
 
 
 def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any]) -> dict[str, Any]:
+    deepseek = is_deepseek(model)
     messages: list[dict[str, Any]] = []
     pending_tool_ids: dict[str, None] = {}
 
@@ -33,7 +49,12 @@ def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any
         # A saved call may have outlived its execution (e.g. process exit).
         # Satisfy the HTTP protocol without inventing success or altering Session.
         messages.extend(
-            {"role": "tool", "tool_call_id": call_id, "content": "No result provided"} for call_id in pending_tool_ids
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": "TOOL_OUTCOME_UNKNOWN: no recorded result; inspect actual state before repeating this action.",
+            }
+            for call_id in pending_tool_ids
         )
         pending_tool_ids.clear()
 
@@ -66,6 +87,8 @@ def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any
             ]
             if thinking:
                 converted["reasoning_content"] = "".join(block["thinking"] for block in thinking)
+            elif deepseek and context.get("tools"):
+                converted["reasoning_content"] = ""
             calls = [
                 block for block in message["content"] if isinstance(block, dict) and block.get("type") == "toolCall"
             ]
@@ -77,7 +100,7 @@ def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any
                         "type": "function",
                         "function": {
                             "name": call["name"],
-                            "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+                            "arguments": _arguments(call),
                         },
                     }
                     for call in calls
@@ -89,36 +112,56 @@ def _payload(model: Model, context: Mapping[str, Any], options: Mapping[str, Any
         "messages": messages,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_completion_tokens": options.get("maxTokens") or model["maxTokens"],
+        "max_tokens" if deepseek else "max_completion_tokens": options.get("maxTokens") or model["maxTokens"],
     }
+    if deepseek:
+        payload.update(thinking_options(options.get("reasoning")))
     if options.get("temperature") is not None:
         payload["temperature"] = options["temperature"]
     if context.get("tools"):
+        tools = context["tools"]
+        if deepseek:
+            tools = sorted(tools, key=lambda tool: str(get_field(tool, "name")))
         payload["tools"] = [
             {
                 "type": "function",
                 "function": {key: get_field(tool, key) for key in ("name", "description", "parameters")},
             }
-            for tool in context["tools"]
+            for tool in tools
         ]
+        if deepseek:
+            # Schema property insertion order must not invalidate an unchanged catalog.
+            payload["tools"] = json.loads(json.dumps(payload["tools"], ensure_ascii=False, sort_keys=True))
+    if options.get("toolChoice") is not None:
+        payload["tool_choice"] = options["toolChoice"]
     return payload
 
 
 def _usage(raw: Mapping[str, Any]) -> dict[str, Any]:
-    usage = {
-        target: raw[source]
+    def count(value: Any) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    usage: dict[str, Any] = {
+        target: count(raw[source])
         for source, target in (
             ("prompt_tokens", "input"),
             ("completion_tokens", "output"),
             ("total_tokens", "totalTokens"),
         )
-        if raw.get(source) is not None
+        if count(raw.get(source)) is not None
     }
-    cached = (raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+    details = raw.get("prompt_tokens_details")
+    cached = count(details.get("cached_tokens")) if isinstance(details, Mapping) else None
+    if cached is None:
+        cached = count(raw.get("prompt_cache_hit_tokens"))
+    missed = count(raw.get("prompt_cache_miss_tokens"))
+    if "input" not in usage and cached is not None and missed is not None:
+        usage["input"] = cached + missed
     if cached is not None:
-        usage["cacheRead"] = cached
-        if "input" in usage:
-            usage["input"] -= cached
+        if "input" not in usage or cached <= usage["input"]:
+            usage["cacheRead"] = cached
+            if "input" in usage:
+                usage["input"] -= cached
     return usage
 
 
@@ -159,6 +202,7 @@ def stream_chat_completions(
     }
     published = False
     retryable_response = True
+    response_headers = httpx.Headers()
 
     def emit(event_type: str, **fields: Any) -> None:
         nonlocal published
@@ -166,7 +210,8 @@ def stream_chat_completions(
         stream.push({"type": event_type, "partial": copy.deepcopy(message), **fields})
 
     async def request(client: httpx.AsyncClient, payload: Any) -> None:
-        nonlocal retryable_response
+        nonlocal retryable_response, response_headers
+        started = time.monotonic()
         if signal := options.get("signal"):
             signal.throw_if_aborted()
         headers = {"Authorization": f"Bearer {api_key}", "Accept": "text/event-stream"}
@@ -181,11 +226,27 @@ def stream_chat_completions(
         ) as response:
             # A known permanent status stays permanent even if reading its
             # error body subsequently times out or disconnects.
-            retryable_response = response.is_success or response.status_code in _TRANSIENT_HTTP_STATUSES
+            response_headers = response.headers
+            retryable_response = (
+                response.is_success or response.status_code in TRANSIENT_STATUSES
+            ) and response.headers.get("x-should-retry") != "false"
             if callback := options.get("onResponse"):
                 await maybe_await(callback({"status": response.status_code, "headers": dict(response.headers)}))
             if not response.is_success:
+                message["httpStatus"] = response.status_code
                 body = (await response.aread()).decode("utf-8", errors="replace")
+                try:
+                    failure = provider_failure(json.loads(body), response.status_code)
+                    if failure.code in {
+                        "context_overflow",
+                        "invalid_api_key",
+                        "insufficient_quota",
+                        "billing_hard_limit_reached",
+                        "quota_exceeded",
+                    }:
+                        raise failure
+                except json.JSONDecodeError:
+                    pass
                 raise httpx.HTTPStatusError(
                     f"Chat Completions HTTP {response.status_code}: {body}",
                     request=response.request,
@@ -202,7 +263,7 @@ def stream_chat_completions(
                     break
                 raw = json.loads(data)
                 if raw.get("error"):
-                    raise ValueError(f"Chat Completions error: {raw['error']}")
+                    raise provider_failure(raw)
                 if raw.get("id"):
                     message.setdefault("responseId", raw["id"])
                 if raw.get("model") and raw["model"] != model["id"]:
@@ -218,6 +279,7 @@ def stream_chat_completions(
                     value = delta.get(source)
                     if not value:
                         continue
+                    message.setdefault("timeToFirstTokenMs", (time.monotonic() - started) * 1000)
                     if kind not in block_indexes:
                         block_indexes[kind] = len(message["content"])
                         block = {"type": kind, kind: ""}
@@ -229,6 +291,7 @@ def stream_chat_completions(
                     message["content"][index][kind] += value
                     emit(f"{kind}_delta", contentIndex=index, delta=value)
                 for call in delta.get("tool_calls") or []:
+                    message.setdefault("timeToFirstTokenMs", (time.monotonic() - started) * 1000)
                     stream_index = call.get("index")
                     call_id = call.get("id")
                     if stream_index is not None and (type(stream_index) is not int or stream_index < 0):
@@ -270,6 +333,8 @@ def stream_chat_completions(
                 if choice.get("finish_reason") is not None:
                     reason = choice["finish_reason"]
             if reason not in {"stop", "length", "tool_calls"}:
+                if reason is None:
+                    raise ProviderFailure("Stream ended without a supported finish_reason", "stream_closed", True)
                 raise ValueError(f"Stream ended without a supported finish_reason: {reason!r}")
             if tool_arguments and reason == "stop":
                 raise ValueError("Tool calls require finish_reason 'tool_calls' to execute")
@@ -284,11 +349,14 @@ def stream_chat_completions(
                     raise ValueError(f"Tool call {block['id']!r} is missing its name")
                 try:
                     block["arguments"] = json.loads(arguments, parse_constant=_reject_json_constant)
+                    if is_deepseek(model):
+                        block["argumentsJson"] = arguments
                 except ValueError as error:
                     if reason != "length":
                         raise ValueError(f"Invalid JSON arguments for tool call {block['id']!r}: {error}") from error
                     # Keep unparseable previews empty. The loop rejects the entire
                     # length-truncated batch and feeds the failure back to the model.
+            message["durationMs"] = (time.monotonic() - started) * 1000
             for index, block in enumerate(message["content"]):
                 kind = block["type"]
                 if kind == "toolCall":
@@ -297,17 +365,24 @@ def stream_chat_completions(
                     emit(f"{kind}_end", contentIndex=index, content=block[kind])
 
     async def request_with_retries(client: httpx.AsyncClient, payload: Any) -> None:
+        nonlocal published, retryable_response, response_headers
         retries = options.get("maxRetries", 2)
+        stream_retries = options.get("streamMaxRetries", 0)
+        base_delay = options.get("retryBaseDelayMs", 100)
         delay_cap = options.get("maxRetryDelayMs", 1000)
         timeout = options.get("timeoutMs", 60_000)
         if type(retries) is not int or retries < 0:
             raise ValueError("maxRetries must be a non-negative integer")
+        if type(stream_retries) is not int or stream_retries < 0:
+            raise ValueError("streamMaxRetries must be a non-negative integer")
+        if not isinstance(base_delay, (int, float)) or not math.isfinite(base_delay) or base_delay < 0:
+            raise ValueError("retryBaseDelayMs must be finite and non-negative")
         if not isinstance(delay_cap, (int, float)) or not math.isfinite(delay_cap) or delay_cap < 0:
             raise ValueError("maxRetryDelayMs must be finite and non-negative")
         if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeoutMs must be finite and positive")
-        delay = min(100, delay_cap)
-        for attempt in range(retries + 1):
+        request_failures = stream_failures = 0
+        for attempt in range(retries + stream_retries + 1):
             if signal := options.get("signal"):
                 signal.throw_if_aborted()
             reservation = None
@@ -315,28 +390,53 @@ def stream_chat_completions(
             attempt_payload = copy.deepcopy(payload)
             if budget is not None:
                 reservation = budget.reserve(attempt_payload)
-            message.pop("usage", None)
+            published = False
+            retryable_response = True
+            response_headers = httpx.Headers()
+            failure: BaseException | None = None
             try:
                 async with asyncio.timeout(timeout / 1000):
                     await request(client, attempt_payload)
                 return
-            except (httpx.HTTPStatusError, httpx.TransportError, TimeoutError) as error:
-                transient = (
-                    error.response.status_code in _TRANSIENT_HTTP_STATUSES
-                    if isinstance(error, httpx.HTTPStatusError)
-                    else isinstance(
-                        error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, TimeoutError)
-                    )
-                )
-                if not transient or not retryable_response or published or attempt == retries:
+            except (httpx.HTTPStatusError, httpx.TransportError, TimeoutError, ProviderFailure) as error:
+                _, transient = failure_info(error)
+                if not transient or not retryable_response:
                     raise
-                # Only the failed HTTP request is repeated. No model events or
-                # tool execution can be replayed across this boundary.
-                await asyncio.sleep(delay / 1000)
-                delay = min(delay * 2, delay_cap)
+                if published:
+                    if stream_failures >= stream_retries:
+                        raise
+                    stream_failures += 1
+                else:
+                    if request_failures >= retries:
+                        raise
+                    request_failures += 1
+                failure = error
             finally:
                 if reservation is not None and budget is not None:
                     budget.settle(reservation, message.get("usage"))
+            if failure is not None:
+                code, _ = failure_info(failure)
+                failed = copy.deepcopy(message) if published else None
+                if failed is not None:
+                    failed.update(stopReason="error", errorMessage=str(failure), errorCode=code, retryable=True)
+                delay = retry_delay_ms(base_delay, delay_cap, attempt + 1, response_headers)
+                retry_event = {
+                    "type": "retry",
+                    "attempt": attempt + 1,
+                    "retryKind": "stream" if published else "request",
+                    "delayMs": delay,
+                    "errorCode": code,
+                    "error": failed,
+                }
+                stream.push(retry_event)
+                # A replacement is a new response, never concatenated with the abandoned attempt.
+                for key in list(message):
+                    if key not in {"role", "api", "provider", "model", "timestamp"}:
+                        del message[key]
+                message.update(content=[], stopReason="stop")
+                await asyncio.sleep(delay / 1000)
+                if signal := options.get("signal"):
+                    signal.throw_if_aborted()
 
     async def run() -> object:
         signal = options.get("signal")
@@ -364,6 +464,13 @@ def stream_chat_completions(
             reason = "aborted" if isinstance(error, asyncio.CancelledError) or (signal and signal.aborted) else "error"
             message["stopReason"] = reason
             message["errorMessage"] = str(error) or type(error).__name__
+            message["errorCode"], message["retryable"] = failure_info(error)
+            if not retryable_response:
+                message["retryable"] = False
+            if reason == "aborted":
+                message.update(errorCode="cancelled", retryable=False)
+            if isinstance(error, httpx.HTTPStatusError):
+                message["httpStatus"] = error.response.status_code
             stream.push({"type": "error", "reason": reason, "error": message})
         finally:
             if remove_abort is not None:

@@ -7,14 +7,16 @@ import hashlib
 import json
 import posixpath
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-from ._task_docker import DockerError
+from ._task_docker import DockerError, DockerTaskEnv
 from ._task_snapshot import RepositorySnapshot, SnapshotCleanupError, capture_snapshot
 from .abort import AbortSignal
 from .harness.agent_harness import AgentHarness
-from .harness.session import Session
+from .harness.session import InMemorySessionStorage, Session
+from .harness.system_prompt import build_coding_system_prompt
 from .models import Models
 from .types import AgentTool, AgentToolResult, AgentToolUpdateCallback
 
@@ -23,30 +25,31 @@ if TYPE_CHECKING:
 
 
 class Delegation:
-    def __init__(self, task: RepositoryTask, storage_factory: Callable[[], Any]) -> None:
+    def __init__(self, task: RepositoryTask, storage_factory: Callable[[], InMemorySessionStorage]) -> None:
         self.task = task
         self.storage_factory = storage_factory
-        self.children: dict[str, asyncio.Task[dict[str, Any]]] = {}
-        self.harnesses: dict[str, AgentHarness] = {}
-        self.ready: dict[str, asyncio.Event] = {}
+        self._session_storages: dict[str, InMemorySessionStorage] = {}
+        self._children: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._harnesses: dict[str, AgentHarness] = {}
+        self._ready: dict[str, asyncio.Event] = {}
         self.snapshot: RepositorySnapshot | None = None
         self.snapshot_users: set[str] = set()
         self.lifecycle_lock = asyncio.Lock()
         self.cleanup_failed = False
         self.child_sequence = 0
-        self.results: list[dict[str, Any]] = []
+        self._results: list[dict[str, Any]] = []
         self.notifications: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
         self.wait_cancellation: asyncio.Event | None = None
-        self.steered: set[str] = set()
-        self.delivered: set[str] = set()
+        self._steered: set[str] = set()
+        self._delivered: set[str] = set()
         self.run_ids: dict[str, str] = {}
-        self.evidence_lock = asyncio.Lock()
-        self.evidence: dict[str, str] = {}
-        self.verified: dict[str, str] = {}
+        self._evidence_lock = asyncio.Lock()
+        self._evidence: dict[str, str] = {}
+        self._verified: dict[str, str] = {}
 
     def _event(self, kind: str, child_id: str, **data: Any) -> None:
-        if kind == "child_agent_start" and child_id in self.ready:
-            self.ready[child_id].set()
+        if kind == "child_agent_start" and child_id in self._ready:
+            self._ready[child_id].set()
         self.task._emit(
             {
                 "type": kind,
@@ -68,11 +71,11 @@ class Delegation:
         content = message.get("content", [])
         for block in content if isinstance(content, list) else []:
             text = block.get("text", "") if isinstance(block, dict) else ""
-            for report in self.results:
+            for report in self._results:
                 if text == self.result_message(report):
-                    self.delivered.add(str(report["child_id"]))
+                    self._delivered.add(str(report["child_id"]))
 
-    async def _stop_container(self) -> None:
+    async def stop_container(self) -> None:
         env = self.task._env
         if env is not None:
             if not self.task._cancelled:
@@ -81,12 +84,53 @@ class Delegation:
 
     @property
     def active(self) -> bool:
-        return bool(self.children) or self.cleanup_failed
+        return bool(self._children) or self.cleanup_failed
+
+    async def next_result_message(self) -> str | None:
+        """Claim the next undelivered result, waiting for active children if needed."""
+        while self._children or self._results:
+            if not self._results:
+                await asyncio.wait(list(self._children.values()), return_when=asyncio.FIRST_COMPLETED)
+            if not self._results:
+                continue
+            report = self._results.pop(0)
+            child_id = str(report["child_id"])
+            if child_id in self._delivered:
+                continue
+            message = self.result_message(report)
+            if len(message.encode()) > self.task.config.output_bytes:
+                raise DockerError("child report cannot fit the configured output limit")
+            self.task._check_stopped()
+            return "A child result is queued; continue." if child_id in self._steered else message
+        return None
+
+    async def refresh_evidence(self, path: str, env: DockerTaskEnv, signal: AbortSignal | None) -> bytes:
+        async with self._evidence_lock:
+            if path not in self._evidence:
+                raise ValueError("path is not child evidence")
+            data = await env.read_evidence(path, signal)
+            self._verified[path] = hashlib.sha256(data).hexdigest()
+            return data
+
+    @asynccontextmanager
+    async def mutation_guard(self, env: DockerTaskEnv, signal: AbortSignal | None) -> AsyncIterator[None]:
+        async with self._evidence_lock:
+            for path in self._evidence:
+                digest = self._verified.get(path)
+                if digest is None:
+                    raise DockerError("read current child evidence with verify_evidence before writing")
+                current = await env.read_evidence(path, signal)
+                if hashlib.sha256(current).hexdigest() != digest:
+                    self._verified.pop(path, None)
+                    raise DockerError("child evidence changed; verify current content before writing")
+            self.task._check_stopped()
+            self._verified.clear()
+            yield
 
     async def start(self, goal: str, context: str, signal: AbortSignal | None) -> dict[str, Any]:
         async with self.lifecycle_lock:
             self.task._check_stopped()
-            if len(self.children) >= 2 or self.cleanup_failed:
+            if len(self._children) >= 2 or self.cleanup_failed:
                 raise DockerError("child capacity is occupied")
             if self.task.config.api_key in goal or self.task.config.api_key in context:
                 raise DockerError("child input contains model credential")
@@ -102,7 +146,7 @@ class Delegation:
                         self.task.config.snapshot_bytes,
                         self.task.config.command_timeout,
                         signal,
-                        self._stop_container,
+                        self.stop_container,
                     )
                     created_snapshot = True
                 snapshot = self.snapshot
@@ -111,10 +155,10 @@ class Delegation:
                     signal.throw_if_aborted()
                 observed: dict[str, str] = {}
                 harness = self._create_harness(child_id, snapshot, observed, replay_agent)
-                self.harnesses[child_id] = harness
-                self.ready[child_id] = asyncio.Event()
+                self._harnesses[child_id] = harness
+                self._ready[child_id] = asyncio.Event()
                 self.snapshot_users.add(child_id)
-                self.children[child_id] = asyncio.create_task(
+                self._children[child_id] = asyncio.create_task(
                     self._run(child_id, goal, context, snapshot, harness, observed)
                 )
                 self._event("child_started", child_id, snapshot_version=snapshot.version, replay_agent=replay_agent)
@@ -137,8 +181,7 @@ class Delegation:
                         error = SnapshotCleanupError(f"snapshot cleanup could not be confirmed: {cleanup_exc}")
                 if isinstance(error, SnapshotCleanupError):
                     self.cleanup_failed = True
-                    self.task._stop_error = "snapshot startup cleanup could not be confirmed: " + str(error)
-                    self.task._request_stop("failed")
+                    self.task._record_cleanup_failure("snapshot startup cleanup could not be confirmed: " + str(error))
                 self._event("child_start_failed", child_id)
                 if error is failure:
                     raise
@@ -150,9 +193,9 @@ class Delegation:
             signal.throw_if_aborted()
         if self.task.config.api_key in message or len(message.encode()) > self.task.config.output_bytes:
             raise DockerError("child message is invalid or exceeds the output limit")
-        harness = self.harnesses.get(child_id)
-        child = self.children.get(child_id)
-        ready = self.ready.get(child_id)
+        harness = self._harnesses.get(child_id)
+        child = self._children.get(child_id)
+        ready = self._ready.get(child_id)
         if harness is None or child is None or ready is None:
             raise DockerError("child is not running")
         if not ready.is_set():
@@ -247,24 +290,25 @@ class Delegation:
             if cfg.policy == "interactive" and "read" in cfg.approval_tools:
                 raise DockerError("child cannot request approval for read")
             name = posixpath.normpath(args["path"])
-            data = await snapshot.read(args["path"], cfg.output_bytes, signal, self._stop_container)
+            data = await snapshot.read(args["path"], cfg.output_bytes, signal, self.stop_container)
             task._check_stopped()
             digest = hashlib.sha256(data).hexdigest()
-            async with self.evidence_lock:
+            async with self._evidence_lock:
                 observed[name] = digest
-                self.evidence[name] = digest
-                self.verified.pop(name, None)
+                self._evidence[name] = digest
+                self._verified.pop(name, None)
             if len(data) > 4096:
-                reference = uuid.uuid4().hex
-                task._evidence_refs[reference] = {
-                    "kind": "snapshot",
-                    "path": args["path"],
-                    "snapshot": snapshot,
-                    "owner": child_id,
-                    "sha256": digest,
-                    "size": len(data),
-                    "snapshot_version": snapshot.version,
-                }
+                reference = task._register_evidence(
+                    {
+                        "kind": "snapshot",
+                        "path": args["path"],
+                        "snapshot": snapshot,
+                        "owner": child_id,
+                        "sha256": digest,
+                        "size": len(data),
+                        "snapshot_version": snapshot.version,
+                    }
+                )
                 details = {
                     "evidence_ref": reference,
                     "sha256": digest,
@@ -346,22 +390,34 @@ class Delegation:
             read_evidence,
             execution_mode="sequential",
         )
+        storage = self.storage_factory()
         harness = AgentHarness(
             {
                 "env": task._env,
-                "session": Session(self.storage_factory()),
+                "session": Session(storage),
                 "models": Models(
-                    api_key=cfg.api_key, http_client=cfg.http_client, task_budget=task._budget, task_agent=replay_agent
+                    api_key=cfg.api_key,
+                    http_client=cfg.http_client,
+                    task_budget=task._budget,
+                    task_agent=replay_agent,
+                    stream_max_retries=cfg.stream_max_retries,
+                    retry_base_delay_ms=500,
+                    max_retry_delay_ms=10000,
                 ),
                 "model": {
                     "id": cfg.model_id,
                     "api": "openai-completions",
-                    "provider": "openai-compatible",
+                    "provider": cfg.provider,
                     "baseUrl": cfg.base_url,
                     "contextWindow": cfg.context_window,
                     "maxTokens": cfg.max_tokens,
                 },
-                "systemPrompt": "You are a read-only child investigator. Read repository files using read_snapshot and use read_evidence for your authorized references. Return JSON with conclusion (string), evidence (list of paths read), and unresolved (list of strings).",
+                "thinkingLevel": cfg.thinking_level,
+                "maxRepeatedToolFailures": cfg.max_repeated_tool_failures,
+                "systemPrompt": build_coding_system_prompt(
+                    "You are a read-only child investigator. Read repository files using read_snapshot and use read_evidence for your authorized references. Return JSON with conclusion (string), evidence (list of paths read), and unresolved (list of strings).",
+                    [tool, message_tool, evidence_tool],
+                ),
                 "tools": [tool, message_tool, evidence_tool],
             }
         )
@@ -372,8 +428,14 @@ class Delegation:
                 child_event=event,
                 toolCallId=event.get("toolCallId"),
                 toolName=event.get("toolName"),
+                attempt=event.get("attempt"),
+                retryKind=event.get("retryKind"),
+                delayMs=event.get("delayMs"),
+                errorCode=event.get("errorCode"),
+                repetitions=event.get("repetitions"),
             )
         )
+        self._session_storages[child_id] = storage
         return harness
 
     async def _run(
@@ -423,15 +485,22 @@ class Delegation:
         finally:
             report.update(child_id=child_id, snapshot_version=snapshot.version)
             report["observed_paths"] = sorted(observed)
-            async with self.evidence_lock:
-                self.evidence.update(observed)
+            async with self._evidence_lock:
+                self._evidence.update(observed)
                 for path in observed:
-                    self.verified.pop(path, None)
+                    self._verified.pop(path, None)
+            session_saved = await task._save_child_session(
+                child_id, self.run_ids[child_id], self._session_storages.pop(child_id)
+            )
+            report["session_saved"] = session_saved
+            if not session_saved:
+                report["stopReason"] = "error"
+                report["unresolved"].append("child session could not be retained")
             cleanup_ok = True
             async with self.lifecycle_lock:
                 if len(self.snapshot_users) == 1:
                     try:
-                        if not (task._cancelled and task._env is not None and task._env._stopped):
+                        if not (task._cancelled and task._env is not None and task._env.stopped):
                             await snapshot.cleanup()
                         self.snapshot = None
                     except Exception as exc:
@@ -439,12 +508,11 @@ class Delegation:
                         self.cleanup_failed = True
                         report["stopReason"] = "error"
                         report["unresolved"].append("snapshot cleanup failed: " + str(exc))
-                        task._stop_error = "snapshot cleanup could not be confirmed"
-                        task._request_stop("failed")
+                        task._record_cleanup_failure("snapshot cleanup could not be confirmed")
                 if cleanup_ok:
                     self.snapshot_users.discard(child_id)
-                self.harnesses.pop(child_id, None)
-                self.ready.pop(child_id, None)
+                self._harnesses.pop(child_id, None)
+                self._ready.pop(child_id, None)
             if len(self.result_message(report).encode()) > cfg.output_bytes:
                 report = {
                     "child_id": child_id,
@@ -469,9 +537,9 @@ class Delegation:
                         **reference,
                     }
             except Exception as exc:
-                task._child_reports_error = str(exc).replace(cfg.api_key, "[redacted]")
+                report_error = task._record_child_report_failure(exc)
                 report["stopReason"] = "error"
-                report.setdefault("unresolved", []).append("child report was not saved: " + task._child_reports_error)
+                report.setdefault("unresolved", []).append("child report was not saved: " + report_error)
                 if len(self.result_message(report).encode()) > 4096:
                     report = {
                         "child_id": child_id,
@@ -481,13 +549,14 @@ class Delegation:
                         "available": False,
                         "unresolved": ["child report was not saved"],
                     }
-            self.results.append(report)
+            self._results.append(report)
             self._event(
                 "child_completed",
                 child_id,
                 reason=report["stopReason"],
                 snapshot_version=snapshot.version,
                 report_saved=saved,
+                session_saved=session_saved,
                 report=report if len(json.dumps(report).encode()) <= cfg.output_bytes else None,
             )
             if not task._cancelled:
@@ -496,8 +565,7 @@ class Delegation:
                         child_id, "completed", reason=report["stopReason"], snapshot_version=snapshot.version
                     )
                 except DockerError as exc:
-                    task._stop_error = str(exc)
-                    task._request_stop("failed")
+                    task._record_cleanup_failure(str(exc))
             if (
                 not task._cancelled
                 and task._harness is not None
@@ -505,13 +573,13 @@ class Delegation:
             ):
                 try:
                     await task._harness.steer(self.result_message(report))
-                    self.steered.add(child_id)
+                    self._steered.add(child_id)
                 except Exception:
                     # An idle parent will receive the result in its next prompt.
                     pass
-            self.children.pop(child_id, None)
+            self._children.pop(child_id, None)
         return report
 
     async def stop(self) -> None:
-        await asyncio.gather(*(harness.abort() for harness in list(self.harnesses.values())))
-        await asyncio.gather(*list(self.children.values()))
+        await asyncio.gather(*(harness.abort() for harness in list(self._harnesses.values())))
+        await asyncio.gather(*list(self._children.values()))
