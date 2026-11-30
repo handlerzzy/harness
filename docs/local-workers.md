@@ -75,7 +75,7 @@ saved Session remains an audit of what happened. To dispose of retained work
 explicitly, call `discard_worker` with a **closed** worker's ID. This deletes
 its retained workspace, per-run worker artifacts and saved worker Session;
 report records and task traces remain and may refer to paths that no longer
-exist. Integration is a separate, later feature.
+exist. Integration is a separate action from completion.
 
 Each worker has an independent worktree seeded from the main Agent's **actual
 working content** at delegation: tracked modifications and deletions, and new
@@ -108,10 +108,27 @@ budget and deadline. Exhaustion stops the whole task and retains worker artifact
 `collaboration=False` removes delegation entirely. The existing explicit Docker
 delegation path retains its separate two-child limit.
 
-`sync_workspace: true` remains unavailable and fails explicitly. Integration
-and workspace synchronization are delivered by the following tickets.
-Worker patches describe changes against the
-original captured baseline; they are not an incremental integration protocol.
+The main Agent can call `integrate_worker` with the host-issued `worker_id` and
+completed `run_id`. The host compares captured file contents, modes and deletions
+against the worker's last accepted delivery (or its initial baseline), and merges
+them with the current main worktree. Integration is serialized with main workspace
+mutations. A conflicting delivery is left untouched and reports the affected paths
+and retained worker artifacts; the main Agent may resolve it or continue that worker
+with revision instructions. Repeating an accepted run or submitting an older run
+returns `already_integrated`; a later run contributes only changes since the last
+accepted run. Permission checks still apply to each affected path.
+
+Integration records include the worker and run, baseline and delivery digests, and
+the resulting workspace digest. Host verification executes on the combined main
+workspace; its result records the workspace digest and is incomplete if the
+workspace changes while the command runs. A worker finishing, an integration
+succeeding, and the combined verification passing are distinct outcomes. As with
+other local operations, outside processes are not isolated from the worktree.
+
+`sync_workspace: true` remains unavailable and fails explicitly; workspace
+synchronization is covered by the next ticket. Worker patch files remain relative
+to the original captured baseline; the host uses recorded delivery contents for
+incremental integration.
 Cancelling the whole task stops active
 model/tool execution and retains partial worker files, patches and sessions.
 

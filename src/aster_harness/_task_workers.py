@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import hashlib
 import io
@@ -20,6 +21,7 @@ from ._task_archive import extract_task_archive
 from ._task_context import repository_instructions
 from ._task_delegation import Delegation
 from ._task_docker import DockerTaskEnv
+from ._task_integration import apply, merge, unpack
 from ._task_local import LocalTaskEnv
 from ._task_patch import create_patch
 from ._task_worktree import archive_paths, capture_git, prepare_worktree
@@ -51,6 +53,10 @@ class Workers(Delegation):
         self._accepted: dict[str, dict[str, str]] = {}
         self._in_context: dict[str, set[str]] = {}
         self._cancelled_messages: dict[str, set[str]] = {}
+        self._integration_lock = asyncio.Lock()
+        self._baselines: dict[str, bytes] = {}
+        self._deliveries: dict[str, list[tuple[str, bytes]]] = {}
+        self._integrated: dict[str, int] = {}
 
     @staticmethod
     def _message_id(message: str) -> str | None:
@@ -91,10 +97,17 @@ class Workers(Delegation):
     async def mutation_guard(
         self, env: DockerTaskEnv | LocalTaskEnv, signal: AbortSignal | None
     ) -> AsyncIterator[None]:
-        self.task._check_stopped()
-        if signal:
-            signal.throw_if_aborted()
-        yield
+        if env is self.task._env:
+            async with self._integration_lock:
+                self.task._check_stopped()
+                if signal:
+                    signal.throw_if_aborted()
+                yield
+        else:
+            self.task._check_stopped()
+            if signal:
+                signal.throw_if_aborted()
+            yield
 
     def tools(self) -> list[AgentTool]:
         async def subagent(
@@ -145,7 +158,26 @@ class Workers(Delegation):
             receipt = await self.discard_worker(args["worker_id"])
             return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
 
+        async def integrate(
+            call_id: str, args: Any, signal: AbortSignal | None, _update: AgentToolUpdateCallback | None
+        ) -> AgentToolResult:
+            receipt = await self.integrate_worker(args["worker_id"], args["run_id"], call_id, signal)
+            return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
+
         return [
+            AgentTool(
+                "integrate_worker",
+                "Integrate worker",
+                "Integrate a completed worker run into the main workspace; conflicts retain both versions.",
+                {
+                    "type": "object",
+                    "properties": {"worker_id": {"type": "string"}, "run_id": {"type": "string"}},
+                    "required": ["worker_id", "run_id"],
+                    "additionalProperties": False,
+                },
+                integrate,
+                execution_mode="sequential",
+            ),
             AgentTool(
                 "subagent",
                 "Subagent",
@@ -219,6 +251,76 @@ class Workers(Delegation):
                 )
             ],
         ]
+
+    async def integrate_worker(
+        self, worker_id: str, run_id: str, call_id: str, signal: AbortSignal | None
+    ) -> dict[str, Any]:
+        async with self._integration_lock:
+            self.task._check_stopped()
+            deliveries = self._deliveries.get(worker_id, [])
+            index = next((i for i, (run, _) in enumerate(deliveries) if run == run_id), -1)
+            if index < 0:
+                raise ValueError("unknown or unfinished worker run")
+            last = self._integrated.get(worker_id, -1)
+            if index <= last:
+                return {"worker_id": worker_id, "run_id": run_id, "status": "already_integrated"}
+            directory = self.task.storage / self.task.task_id / "workers" / worker_id
+            base = self._baselines[worker_id] if last < 0 else deliveries[last][1]
+            delivery = deliveries[index][1]
+            env = self.task._env
+            assert isinstance(env, LocalTaskEnv)
+            config = self.task.config
+            paths = tuple(set(archive_paths(base)) | set(archive_paths(delivery)))
+            parent = await asyncio.to_thread(
+                capture_git, Path(env.cwd), config.workspace_bytes, config.worker_include_paths, paths
+            )
+            changes, deleted, conflicts = await asyncio.to_thread(merge, unpack(base), unpack(parent), unpack(delivery))
+            if conflicts:
+                return {
+                    "worker_id": worker_id,
+                    "run_id": run_id,
+                    "status": "conflict",
+                    "paths": conflicts,
+                    "workspace": str(directory / "workspace"),
+                    "delivery": str(directory / ("delivery-" + run_id)),
+                    "baseline": str(directory / "baseline.tar"),
+                }
+            if any(config.api_key.encode() in content for content, _mode in changes.values()):
+                raise ValueError("worker contribution contains model credential")
+            for path in sorted(set(changes) | set(deleted)):
+                content = changes[path][0] if path in changes else None
+                await self.task._authorize(
+                    "write",
+                    call_id,
+                    {
+                        "path": path,
+                        "operation": "delete" if path in deleted else "integrate",
+                        "content_base64": base64.b64encode(content).decode("ascii") if content is not None else None,
+                        "mode": changes[path][1] if path in changes else None,
+                        "sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
+                    },
+                    signal,
+                )
+            current = await asyncio.to_thread(
+                capture_git, Path(env.cwd), config.workspace_bytes, config.worker_include_paths, paths
+            )
+            if current != parent:
+                raise ValueError("workspace changed during integration; retry")
+            apply(Path(env.cwd), unpack(parent), changes, deleted)
+            self._integrated[worker_id] = index
+            version = await asyncio.to_thread(
+                capture_git, Path(env.cwd), config.workspace_bytes, config.worker_include_paths, paths
+            )
+            receipt = {
+                "worker_id": worker_id,
+                "run_id": run_id,
+                "status": "integrated",
+                "baseline_sha256": hashlib.sha256(base).hexdigest(),
+                "delivery_sha256": hashlib.sha256(delivery).hexdigest(),
+                "workspace_sha256": hashlib.sha256(version).hexdigest(),
+            }
+            self._event("child_integrated", worker_id, **receipt)
+            return receipt
 
     async def stop_worker(self, worker_id: str, *, close: bool) -> dict[str, Any]:
         async with self.lifecycle_lock:
@@ -461,6 +563,8 @@ class Workers(Delegation):
             self._harnesses[worker_id] = harness
             self._session_storages[worker_id] = storage
             self._worker_data[worker_id] = WorkerData(env, directory, archive, commands)
+            self._baselines[worker_id] = archive
+            self._deliveries[worker_id] = []
             self._pending[worker_id] = []
             self._children[worker_id] = asyncio.create_task(
                 self._run_worker(worker_id, text, harness, env, directory, archive, commands)
@@ -625,6 +729,7 @@ class Workers(Delegation):
                     if state == "accepted":
                         self._settle_unprocessed(worker_id, f"[worker message {message_id}]", "worker stopped")
                 self._pending[worker_id] = []
+            data: bytes | None = None
             try:
                 # Export tracked and non-ignored files plus explicit includes,
                 # without Git administrative data. The baseline itself stays immutable.
@@ -652,6 +757,8 @@ class Workers(Delegation):
             except Exception as exc:
                 task._record_child_report_failure(exc)
                 report.update(stopReason="error", report_error=str(exc))
+            if data is not None and report["patch_complete"] and not report.get("report_error"):
+                self._deliveries[worker_id].append((report["run_id"], data))
             # Keep notifications bounded; full artifacts remain on disk.
             notice = {key: value for key, value in report.items() if key != "commands"}
             if len(json.dumps(notice).encode()) > min(4096, cfg.output_bytes):

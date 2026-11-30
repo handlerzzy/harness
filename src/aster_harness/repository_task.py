@@ -331,6 +331,7 @@ class RepositoryTask:
         self._trace_size = 0
         self._trace_error: str | None = None
         self._stall_error: str | None = None
+        self._verification_version: str | None = None
         self._mutation_attempts = 0
         self._commands: dict[str, dict[str, Any]] = {}
         self._command_log_size = 0
@@ -420,6 +421,10 @@ class RepositoryTask:
                     "isError",
                     "budget",
                     "snapshot_version",
+                    "worker_id",
+                    "baseline_sha256",
+                    "delivery_sha256",
+                    "workspace_sha256",
                     "child_id",
                     "replay_agent",
                     "notification_type",
@@ -1030,7 +1035,30 @@ class RepositoryTask:
                 }
             )
             self._commands[verify_id]["verification"] = True
+            version_before: str | None = None
+            if isinstance(env, LocalTaskEnv):
+                before = await asyncio.to_thread(
+                    capture_git,
+                    Path(env.cwd),
+                    self.config.workspace_bytes,
+                    self.config.worker_include_paths,
+                    archive_paths(self.archive),
+                )
+                version_before = hashlib.sha256(before).hexdigest()
             execution = await env.exec(command, {"abortSignal": self._verification_abort.signal})
+            if isinstance(env, LocalTaskEnv):
+                after = await asyncio.to_thread(
+                    capture_git,
+                    Path(env.cwd),
+                    self.config.workspace_bytes,
+                    self.config.worker_include_paths,
+                    archive_paths(self.archive),
+                )
+                version_after = hashlib.sha256(after).hexdigest()
+                self._commands[verify_id]["workspace_sha256"] = version_after
+                self._verification_version = version_after
+                if version_before != version_after:
+                    raise DockerError("workspace changed during verification; verification is incomplete")
             if execution["ok"]:
                 value = execution["value"]
                 failed = value["exitCode"] != 0
@@ -1074,6 +1102,7 @@ class RepositoryTask:
                 {
                     "type": "verification_result",
                     "repair_round": repair_round,
+                    "workspace_sha256": self._verification_version,
                     "reason": "failed" if failed else "passed",
                 }
             )
