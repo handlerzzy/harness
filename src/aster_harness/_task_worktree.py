@@ -47,6 +47,11 @@ def _git(root: Path, *args: str, data: bytes | None = None) -> bytes:
     return result.stdout
 
 
+def git_mode(mode: int) -> int:
+    """Normalize a file mode to the executable bit represented in Git."""
+    return 0o755 if mode & 0o111 else 0o644
+
+
 def archive_paths(archive: bytes) -> tuple[str, ...]:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source:
         return tuple(member.name for member in source if member.isfile())
@@ -153,7 +158,7 @@ def capture_git(root: Path, limit: int, includes: tuple[str, ...] = (), baseline
                     directories.add(str(parent))
                 info = tarfile.TarInfo(name)
                 info.size = len(content)
-                info.mode = 0o755 if before.st_mode & 0o111 else 0o644
+                info.mode = git_mode(before.st_mode)
                 archive.addfile(info, io.BytesIO(content))
                 if buffer.tell() > limit + 8 * 1024**2:
                     raise ValueError("repository archive exceeds workspace limit")

@@ -75,7 +75,9 @@ saved Session remains an audit of what happened. To dispose of retained work
 explicitly, call `discard_worker` with a **closed** worker's ID. This deletes
 its retained workspace, per-run worker artifacts and saved worker Session;
 report records and task traces remain and may refer to paths that no longer
-exist. Integration is a separate action from completion.
+exist. Integration is a separate action from completion. A completed delivery
+remains available for explicit integration after `close_worker`, until the closed
+worker is discarded.
 
 Each worker has an independent worktree seeded from the main Agent's **actual
 working content** at delegation: tracked modifications and deletions, and new
@@ -96,7 +98,9 @@ patch, command exit results and saved child session. The patch applies to the
 recorded baseline and contains only changes made after delegation. Parent
 changes made later do not enter that worktree. Completion means that the worker
 finished its response; it does not mean its patch was integrated or independently
-accepted. The main task's patch contains its own workspace changes.
+accepted. The main task's patch contains its own workspace changes. A run whose
+host patch or report record cannot be retained is reported with an error and is
+not offered for integration.
 
 Set `TaskConfig.worker_capacity` (or CLI `--worker-capacity`) to a non-negative
 integer; the default is 2 and 0 rejects new worker runs. Capacity counts runs
@@ -114,16 +118,31 @@ against the worker's last accepted delivery (or its initial baseline), and merge
 them with the current main worktree. Integration is serialized with main workspace
 mutations. A conflicting delivery is left untouched and reports the affected paths
 and retained worker artifacts; the main Agent may resolve it or continue that worker
-with revision instructions. Repeating an accepted run or submitting an older run
-returns `already_integrated`; a later run contributes only changes since the last
-accepted run. Permission checks still apply to each affected path.
+with revision instructions. After reviewing those paths and editing the main
+workspace as needed, the main Agent may repeat the integration with
+`resolve_conflicts: true`. Conflicting paths then keep the current main workspace
+content, non-conflicting changes are applied, and the run is recorded as accepted;
+the receipt lists `conflicts_resolved`, and later runs are compared with this
+delivery. Without that explicit option, no part of a conflicting delivery is
+applied. Repeating an accepted run or submitting an older run returns
+`already_integrated`; a later run contributes only changes since the last accepted
+run. Permission checks still apply to each affected path. Each integrated path is
+authorized as a host-side write under the main Agent's write policy; the approval
+subject contains the resulting path, content or deletion, mode, digest, worker ID
+and run ID. One-time approvals remain one-time.
 
-Integration records include the worker and run, baseline and delivery digests, and
-the resulting workspace digest. Host verification executes on the combined main
-workspace; its result records the workspace digest and is incomplete if the
-workspace changes while the command runs. A worker finishing, an integration
-succeeding, and the combined verification passing are distinct outcomes. As with
-other local operations, outside processes are not isolated from the worktree.
+Integration records include the worker and run, the initial baseline digest, the
+actual comparison base digest and its run (when the base is a previous delivery),
+the delivery digest, and the resulting workspace digest. Host verification executes
+on the combined main workspace; its result records the workspace digest and is
+incomplete if the workspace changes while the command runs or before final export.
+Applied files are
+recorded before the version is captured. If capture fails, the tool returns
+`integrated_unverified` with the reason; a retry reports that prior state without
+applying the delivery again. Multi-file changes are staged first; if a later write
+fails, the host attempts to restore earlier paths and reports any paths it could not
+restore. A worker finishing, an integration succeeding, and combined verification
+passing are distinct outcomes. Outside processes are not isolated from the worktree.
 
 `sync_workspace: true` remains unavailable and fails explicitly; workspace
 synchronization is covered by the next ticket. Worker patch files remain relative

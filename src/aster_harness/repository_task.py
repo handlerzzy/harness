@@ -289,6 +289,7 @@ class RepositoryTask:
         self.source = source
         self.storage = storage
         self.archive = archive
+        self._version_paths = set(archive_paths(archive))
         self.task_id = uuid.uuid4().hex
         self.agent_id = uuid.uuid4().hex
         self.run_id = uuid.uuid4().hex
@@ -423,8 +424,14 @@ class RepositoryTask:
                     "snapshot_version",
                     "worker_id",
                     "baseline_sha256",
+                    "base_sha256",
+                    "base_run_id",
                     "delivery_sha256",
                     "workspace_sha256",
+                    "verification_sha256",
+                    "conflicts_resolved",
+                    "status",
+                    "integration_error",
                     "child_id",
                     "replay_agent",
                     "notification_type",
@@ -505,6 +512,16 @@ class RepositoryTask:
     def _check_stopped(self) -> None:
         if self._stop_reason is not None:
             raise DockerError("task stopped: " + self._stop_reason)
+
+    def _workspace_version(self, env: LocalTaskEnv) -> str:
+        """Return a canonical digest for captured workspace file content and modes."""
+        data = capture_git(
+            Path(env.cwd),
+            self.config.workspace_bytes,
+            self.config.worker_include_paths,
+            tuple(sorted(self._version_paths)),
+        )
+        return hashlib.sha256(data).hexdigest()
 
     def _record_cleanup_failure(self, message: str) -> None:
         self._stop_error = message.replace(self.config.api_key, "[redacted]")
@@ -1037,24 +1054,10 @@ class RepositoryTask:
             self._commands[verify_id]["verification"] = True
             version_before: str | None = None
             if isinstance(env, LocalTaskEnv):
-                before = await asyncio.to_thread(
-                    capture_git,
-                    Path(env.cwd),
-                    self.config.workspace_bytes,
-                    self.config.worker_include_paths,
-                    archive_paths(self.archive),
-                )
-                version_before = hashlib.sha256(before).hexdigest()
+                version_before = await asyncio.to_thread(self._workspace_version, env)
             execution = await env.exec(command, {"abortSignal": self._verification_abort.signal})
             if isinstance(env, LocalTaskEnv):
-                after = await asyncio.to_thread(
-                    capture_git,
-                    Path(env.cwd),
-                    self.config.workspace_bytes,
-                    self.config.worker_include_paths,
-                    archive_paths(self.archive),
-                )
-                version_after = hashlib.sha256(after).hexdigest()
+                version_after = await asyncio.to_thread(self._workspace_version, env)
                 self._commands[verify_id]["workspace_sha256"] = version_after
                 self._verification_version = version_after
                 if version_before != version_after:
@@ -1407,7 +1410,7 @@ class RepositoryTask:
                             Path(env.cwd),
                             cfg.workspace_bytes,
                             cfg.worker_include_paths,
-                            archive_paths(self.archive),
+                            tuple(sorted(self._version_paths)),
                         )
                     elif env.interrupted_archive is not None:
                         data = env.interrupted_archive
@@ -1419,6 +1422,27 @@ class RepositoryTask:
                             limit=cfg.workspace_bytes + 8 * 1024**2,
                             timeout_seconds=cfg.command_timeout,
                         )
+                    if isinstance(env, LocalTaskEnv):
+                        verified = [entry for entry in self._commands.values() if entry.get("verification")]
+                        exported_version = hashlib.sha256(data).hexdigest()
+                        if (
+                            verified
+                            and verified[-1]["status"] == "passed"
+                            and self._verification_version is not None
+                            and exported_version != self._verification_version
+                        ):
+                            verified[-1]["status"] = "incomplete"
+                            self._emit(
+                                {
+                                    "type": "verification_invalidated",
+                                    "reason": "workspace changed before export",
+                                    "verification_sha256": self._verification_version,
+                                    "workspace_sha256": exported_version,
+                                }
+                            )
+                            if reason == "completed":
+                                reason = "failed"
+                            error = "Workspace changed after verification; exported version was not verified"
                     destination = self.storage / self.task_id / "workspace"
                     destination.mkdir(parents=True, exist_ok=False)
                     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
@@ -1446,6 +1470,19 @@ class RepositoryTask:
                     patch_error = None if patch_complete else "snapshot was captured while a command was running"
                 except Exception as exc:
                     patch_error = str(exc).replace(cfg.api_key, "[redacted]")
+                    verified = [entry for entry in self._commands.values() if entry.get("verification")]
+                    if isinstance(env, LocalTaskEnv) and verified and verified[-1]["status"] == "passed":
+                        verified[-1]["status"] = "incomplete"
+                        self._emit(
+                            {
+                                "type": "verification_invalidated",
+                                "reason": "workspace export failed",
+                                "verification_sha256": self._verification_version,
+                            }
+                        )
+                        if reason == "completed":
+                            reason = "failed"
+                        error = f"Workspace export could not be verified: {patch_error}"
                     if len(logs) < len(env.output_paths):
                         logs_error = "one or more command logs could not be exported"
             if create_attempted:
