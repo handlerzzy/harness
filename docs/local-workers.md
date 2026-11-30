@@ -144,10 +144,16 @@ fails, the host attempts to restore earlier paths and reports any paths it could
 restore. A worker finishing, an integration succeeding, and combined verification
 passing are distinct outcomes. Outside processes are not isolated from the worktree.
 
-`sync_workspace: true` remains unavailable and fails explicitly; workspace
-synchronization is covered by the next ticket. Worker patch files remain relative
-to the original captured baseline; the host uses recorded delivery contents for
-incremental integration.
+Pass `sync_workspace: true` with an existing idle worker and a new `task` to
+merge the current main workspace into its worktree before continuing. Ordinary
+follow-ups retain the previous worktree, and a running worker cannot be synced.
+Synchronization keeps unintegrated worker changes and returns `conflict` with
+the paths and worker workspace if the changes cannot be merged; no new worker
+run starts until the conflict is addressed. The worker keeps its conversation
+history and is told to recheck observations of files after a sync. Its next
+patch and integration use the synchronized main content as the comparison
+baseline, so main changes are not redelivered as worker contributions. A
+cancelled preparation leaves both workspaces intact.
 Cancelling the whole task stops active
 model/tool execution and retains partial worker files, patches and sessions.
 

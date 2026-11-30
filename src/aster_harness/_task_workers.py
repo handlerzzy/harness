@@ -38,6 +38,7 @@ class WorkerData:
     env: LocalTaskEnv
     directory: Path
     baseline: bytes
+    baseline_path: Path
     commands: list[dict[str, Any]]
 
 
@@ -50,6 +51,7 @@ class WorkerDelivery:
     runs: list[tuple[str, bytes]] = field(default_factory=list)
     integrated: int = -1
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    syncs: list[tuple[int, bytes]] = field(default_factory=list)
 
 
 class Workers(Delegation):
@@ -121,13 +123,15 @@ class Workers(Delegation):
             self.task._check_stopped()
             if signal:
                 signal.throw_if_aborted()
-            if args.get("sync_workspace"):
-                raise ValueError("sync_workspace requires an existing idle worker and is not available in this version")
             if "worker_id" in args:
                 if "context_mode" in args:
                     raise ValueError("context_mode is only valid for a new worker")
-                receipt = await self.continue_worker(args["worker_id"], args["task"], signal)
+                receipt = await self.continue_worker(
+                    args["worker_id"], args["task"], signal, sync_workspace=args.get("sync_workspace", False)
+                )
             else:
+                if args.get("sync_workspace"):
+                    raise ValueError("sync_workspace requires an existing idle worker")
                 receipt = await self.spawn(args["task"], args.get("context_mode", "fresh"), signal)
             return {"content": [{"type": "text", "text": json.dumps(receipt)}], "details": receipt}
 
@@ -308,8 +312,17 @@ class Workers(Delegation):
             directory = delivery_state.directory
             base_run_id = delivery_state.runs[last][0] if last >= 0 else None
             base = delivery_state.baseline if last < 0 else delivery_state.runs[last][1]
+            for boundary, synced_base in reversed(delivery_state.syncs):
+                if last < boundary <= index:
+                    base = synced_base
+                    base_run_id = None
+                    break
             delivery = delivery_state.runs[index][1]
-            base_path = directory / ("baseline.tar" if base_run_id is None else "delivery-" + base_run_id)
+            base_path = (
+                directory / ("baseline-" + hashlib.sha256(base).hexdigest() + ".tar")
+                if base_run_id is None and base != delivery_state.baseline
+                else directory / ("baseline.tar" if base_run_id is None else "delivery-" + base_run_id)
+            )
             env = self.task._env
             assert isinstance(env, LocalTaskEnv)
             config = self.task.config
@@ -639,11 +652,13 @@ class Workers(Delegation):
             self.run_ids[worker_id] = run_id
             self._harnesses[worker_id] = harness
             self._session_storages[worker_id] = storage
-            self._worker_data[worker_id] = WorkerData(env, directory, archive, commands)
+            self._worker_data[worker_id] = WorkerData(env, directory, archive, directory / "baseline.tar", commands)
             self._deliveries[worker_id] = WorkerDelivery(directory, archive)
             self._pending[worker_id] = []
             self._children[worker_id] = asyncio.create_task(
-                self._run_worker(worker_id, text, harness, env, directory, archive, commands)
+                self._run_worker(
+                    worker_id, text, harness, env, directory, archive, directory / "baseline.tar", commands
+                )
             )
             self._event(
                 "child_started",
@@ -663,7 +678,71 @@ class Workers(Delegation):
                 "workspace": str(workspace),
             }
 
-    async def continue_worker(self, worker_id: str, text: str, signal: AbortSignal | None) -> dict[str, Any]:
+    async def _sync_workspace(self, worker_id: str, signal: AbortSignal | None) -> dict[str, Any] | None:
+        """Merge current main content into an idle worker without accepting its changes."""
+        async with self._integration_lock:
+            self.task._check_stopped()
+            worker = self._worker_data[worker_id]
+            delivery = self._deliveries[worker_id]
+            base = delivery.baseline if delivery.integrated < 0 else delivery.runs[delivery.integrated][1]
+            for boundary, synced_base in reversed(delivery.syncs):
+                if delivery.integrated < boundary:
+                    base = synced_base
+                    break
+            cfg = self.task.config
+            main_env = self.task._env
+            assert isinstance(main_env, LocalTaskEnv)
+            paths = tuple(set(archive_paths(base)) | set(archive_paths(worker.baseline)))
+            parent = await asyncio.to_thread(
+                capture_git, Path(main_env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+            )
+            paths = tuple(set(paths) | set(archive_paths(parent)))
+            current = await asyncio.to_thread(
+                capture_git, Path(worker.env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+            )
+            paths = tuple(set(paths) | set(archive_paths(current)))
+            parent = await asyncio.to_thread(
+                capture_git, Path(main_env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+            )
+            parent_tree, worker_tree = read_tree(parent), read_tree(current)
+            changes, deleted, conflicts = await asyncio.to_thread(merge, read_tree(base), worker_tree, parent_tree)
+            if conflicts:
+                base_path = worker.directory / ("baseline-" + hashlib.sha256(base).hexdigest() + ".tar")
+                base_path.write_bytes(base)
+                return {
+                    "worker_id": worker_id,
+                    "status": "conflict",
+                    "paths": conflicts,
+                    "workspace": worker.env.cwd,
+                    "main_workspace": main_env.cwd,
+                    "base": str(base_path),
+                }
+            if cfg.api_key.encode() in parent:
+                raise ValueError("main workspace contains model credential")
+            parent_check = await asyncio.to_thread(
+                capture_git, Path(main_env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+            )
+            worker_check = await asyncio.to_thread(
+                capture_git, Path(worker.env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+            )
+            if parent_check != parent or worker_check != current:
+                raise ValueError("workspace changed during synchronization; retry")
+            baseline_path = worker.directory / ("baseline-" + hashlib.sha256(parent).hexdigest() + ".tar")
+            baseline_path.write_bytes(parent)
+            self.task._check_stopped()
+            if signal:
+                signal.throw_if_aborted()
+            # No await between installing the merged content and recording its baseline.
+            apply(Path(worker.env.cwd), worker_tree, changes, deleted)
+            worker.baseline = parent
+            worker.baseline_path = baseline_path
+            delivery.syncs.append((len(delivery.runs), parent))
+            self._event("child_workspace_synced", worker_id, baseline_sha256=hashlib.sha256(parent).hexdigest())
+            return None
+
+    async def continue_worker(
+        self, worker_id: str, text: str, signal: AbortSignal | None, *, sync_workspace: bool = False
+    ) -> dict[str, Any]:
         while True:
             current: asyncio.Task[dict[str, Any]] | None = None
             async with self.lifecycle_lock:
@@ -682,6 +761,8 @@ class Workers(Delegation):
                 if worker_id in self._stopping:
                     raise ValueError("worker is stopping")
                 current = self._children.get(worker_id)
+                if sync_workspace and current is not None:
+                    raise ValueError("sync_workspace requires an idle worker")
                 if current is not None and worker_id in self._finishing:
                     pass  # Wait outside the lock until its report is durable.
                 elif current is not None:
@@ -706,11 +787,26 @@ class Workers(Delegation):
                     if len(self._children.keys() | self._stopping) >= self.task.config.worker_capacity:
                         raise ValueError("worker capacity is occupied")
                     worker = self._worker_data[worker_id]
+                    if sync_workspace:
+                        result = await self._sync_workspace(worker_id, signal)
+                        if result is not None:
+                            return result
+                        text = (
+                            "The workspace has been synchronized with the main workspace. "
+                            "Previous observations of files may be stale; recheck them.\n\n" + text
+                        )
                     run_id = uuid.uuid4().hex
                     self.run_ids[worker_id] = run_id
                     self._children[worker_id] = asyncio.create_task(
                         self._run_worker(
-                            worker_id, text, harness, worker.env, worker.directory, worker.baseline, worker.commands
+                            worker_id,
+                            text,
+                            harness,
+                            worker.env,
+                            worker.directory,
+                            worker.baseline,
+                            worker.baseline_path,
+                            worker.commands,
                         )
                     )
                     self._event("child_started", worker_id, workspace=worker.env.cwd, continuation=True)
@@ -736,6 +832,7 @@ class Workers(Delegation):
         env: LocalTaskEnv,
         directory: Path,
         baseline: bytes,
+        baseline_path: Path,
         commands: list[dict[str, Any]],
     ) -> dict[str, Any]:
         task, cfg = self.task, self.task.config
@@ -745,7 +842,7 @@ class Workers(Delegation):
             "run_id": self.run_ids[worker_id],
             "parent_agent_id": task.agent_id,
             "workspace": env.cwd,
-            "baseline": str(directory / "baseline.tar"),
+            "baseline": str(baseline_path),
             "baseline_sha256": hashlib.sha256(baseline).hexdigest(),
             "stopReason": "error",
             "conclusion": "",
@@ -817,7 +914,7 @@ class Workers(Delegation):
                 with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as source:
                     extract_task_archive(source, exported)
                 patch = directory / ("changes-" + report["run_id"] + ".patch")
-                await asyncio.to_thread(create_patch, directory / "baseline.tar", exported, patch, cfg.output_bytes)
+                await asyncio.to_thread(create_patch, baseline_path, exported, patch, cfg.output_bytes)
                 report.update(patch=str(patch), patch_complete=True)
             except Exception as exc:
                 report.update(stopReason="error", patch_error=str(exc))
