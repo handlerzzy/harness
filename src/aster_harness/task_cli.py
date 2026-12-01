@@ -32,6 +32,12 @@ def parser() -> argparse.ArgumentParser:
         default=[],
         help="Explicit repository-relative ignored file or directory to include",
     )
+    p.add_argument(
+        "--runtime-dependency",
+        action="append",
+        default=[],
+        help="Explicit ignored dependency directory copied separately to each local worktree",
+    )
     p.add_argument("--goal", required=True)
     p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
@@ -121,6 +127,7 @@ async def run(args: argparse.Namespace, api_key: str) -> int:
             storage_dir=args.output,
             image=args.image,
             worker_include_paths=tuple(getattr(args, "worker_include", [])),
+            runtime_dependency_paths=tuple(getattr(args, "runtime_dependency", [])),
             goal=args.goal,
             api_key=api_key,
             base_url=args.base_url,

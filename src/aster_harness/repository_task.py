@@ -26,6 +26,7 @@ from ._task_archive import extract_task_archive
 from ._task_budget import TaskBudget
 from ._task_context import repository_instructions
 from ._task_delegation import Delegation
+from ._task_dependencies import install_dependencies, snapshot_dependencies
 from ._task_docker import DockerError, DockerTaskEnv, run_docker
 from ._task_local import LocalTaskEnv
 from ._task_observability import LangfuseConfig, LangfuseExporter
@@ -120,6 +121,7 @@ class TaskConfig:
     max_verification_repairs: int = 2
     max_repeated_tool_failures: int = 3
     worker_include_paths: tuple[str, ...] = ()
+    runtime_dependency_paths: tuple[str, ...] = ()
     worker_capacity: int = 2
 
 
@@ -209,6 +211,12 @@ def _validate(config: TaskConfig) -> tuple[Path, Path]:
         not isinstance(item, str) for item in config.worker_include_paths
     ):
         raise ValueError("worker_include_paths must be a tuple of explicit relative paths")
+    if not isinstance(config.runtime_dependency_paths, tuple) or any(
+        not isinstance(item, str) for item in config.runtime_dependency_paths
+    ):
+        raise ValueError("runtime_dependency_paths must be a tuple of explicit relative paths")
+    if config.image is not None and config.runtime_dependency_paths:
+        raise ValueError("runtime dependency paths require a local task environment")
     if any(
         type(value) is not int or value < 0
         for value in (config.stream_max_retries, config.max_verification_repairs, config.max_repeated_tool_failures)
@@ -1221,7 +1229,23 @@ class RepositoryTask:
             if self._trace_error:
                 raise DockerError(self._trace_error)
             if cfg.image is None:
-                await asyncio.to_thread(prepare_worktree, self.archive, task_dir / "local")
+                dependency_snapshot = task_dir / "runtime-dependencies"
+                if cfg.runtime_dependency_paths:
+                    with tarfile.open(fileobj=io.BytesIO(self.archive), mode="r:") as source_archive:
+                        source_size = sum(member.size for member in source_archive if member.isfile())
+                    await asyncio.to_thread(
+                        snapshot_dependencies,
+                        self.source,
+                        dependency_snapshot,
+                        cfg.runtime_dependency_paths,
+                        max(0, cfg.workspace_bytes - source_size),
+                        cfg.api_key,
+                    )
+                workspace = await asyncio.to_thread(prepare_worktree, self.archive, task_dir / "local")
+                if cfg.runtime_dependency_paths:
+                    await asyncio.to_thread(
+                        install_dependencies, dependency_snapshot, workspace, cfg.runtime_dependency_paths
+                    )
             else:
                 image_volumes = await self._checked(
                     ["image", "inspect", "--format", "{{json .Config.Volumes}}", cfg.image],

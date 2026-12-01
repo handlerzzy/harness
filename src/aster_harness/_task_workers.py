@@ -20,6 +20,7 @@ from typing import Any, cast
 from ._task_archive import extract_task_archive
 from ._task_context import repository_instructions
 from ._task_delegation import Delegation
+from ._task_dependencies import install_dependencies
 from ._task_docker import DockerTaskEnv
 from ._task_integration import apply, merge, read_tree
 from ._task_local import LocalTaskEnv
@@ -503,6 +504,13 @@ class Workers(Delegation):
             self.run_ids[worker_id] = run_id
             try:
                 workspace = await asyncio.to_thread(prepare_worktree, archive, directory)
+                if cfg.runtime_dependency_paths:
+                    await asyncio.to_thread(
+                        install_dependencies,
+                        task.storage / task.task_id / "runtime-dependencies",
+                        workspace,
+                        cfg.runtime_dependency_paths,
+                    )
             except Exception as exc:
                 self._event("child_start_failed", worker_id, workspace=str(directory), reason=str(exc))
                 raise ValueError(f"worker preparation failed; retained artifacts at {directory}: {exc}") from exc
