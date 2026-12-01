@@ -135,6 +135,7 @@ async def run(config_path: Path, instruction_path: Path) -> int:
             "task_id": result.task_id,
             "reason": result.reason,
             "patch_complete": result.patch_complete,
+            "patch_sha256": None,
             "trace_complete": result.trace_complete,
             "verification": result.verification,
             "error": result.error,
@@ -153,6 +154,7 @@ async def run(config_path: Path, instruction_path: Path) -> int:
             if before != after:
                 raise ValueError("task repository changed while the agent ran")
             (logs / "model.patch").write_bytes(patch)
+            status["patch_sha256"] = hashlib.sha256(patch).hexdigest()
             if patch:
                 for flags in (("--check",), ()):
                     completed = await asyncio.to_thread(

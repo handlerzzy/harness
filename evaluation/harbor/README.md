@@ -59,4 +59,6 @@ ASTER_HARBOR_TEST_SITE_PACKAGES="$SITE_PACKAGES" \
   .venv/bin/pytest -q tests/test_harbor_e2e.py
 ```
 
+`aster-result.json` 中的 `patch_sha256` 是导出的 `model.patch` 的 SHA-256；没有完整导出时为 `null`。
+
 当前限制：`workspace_bytes` 限制初始快照与依赖捕获，不是容器文件系统硬配额；Harbor Docker 后端也没有执行任务的 `storage_mb` 硬配额。仅在具备外部磁盘配额的环境运行，不能把这项限制视作已实施。

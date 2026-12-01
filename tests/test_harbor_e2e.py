@@ -1,5 +1,6 @@
 """Opt-in Harbor acceptance using a real task image and a controlled model."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -168,6 +169,7 @@ def test_harbor_single_task_includes_integrated_worker(tmp_path: Path) -> None:
         assert status["reason"] == "completed" and status["patch_complete"] and status["trace_complete"]
         patch = (agent / "model.patch").read_text()
         assert "aster-parent-check.txt" in patch and "aster-worker-check.txt" in patch
+        assert status["patch_sha256"] == hashlib.sha256((agent / "model.patch").read_bytes()).hexdigest()
         assert list((agent / "child-sessions").glob("*.json"))
         assert (agent / "source.tar").is_file()
         assert json.loads((agent / "aster-manifest.json").read_text())["reported_models"] == ["controlled-returned"]
