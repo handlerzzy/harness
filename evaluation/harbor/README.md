@@ -47,7 +47,7 @@ harbor run -p "$TASK" -e offline_docker:OfflineDockerEnvironment -n 1 \
   -o "$OUTPUT" --job-name single-task --disable-verification -y
 ```
 
-此后端只支持禁网 Agent 阶段，必须禁用 Harbor verifier；要求联网的后续阶段会明确失败。不要使用 `--ae` 或任务环境变量，后端会拒绝它们。`task-timeout` 必须比任务的 Harbor Agent 超时至少短 120 秒，并确保 Harbor 的超时覆盖设置不会缩短这一余量。正式评分与模型自述完成分开解释；这张 ticket 不执行真实模型试跑。Harbor 的 agent 目录包含 `source.tar`（包含当次未提交源码）、`aster-manifest.json`、`model.patch`、事件、主子会话、命令日志及完整性报告。源码包和任务产物应按项目数据敏感度保护。重新运行前先重新生成预检清单，避免源码、数据集或镜像变更造成配置漂移。
+此后端只支持禁网 Agent 阶段，必须禁用 Harbor verifier；要求联网的后续阶段会明确失败。不要使用 `--ae`、额外挂载或任务环境变量，后端会拒绝它们；也不能保留容器。如果仓库位于 `/testbed`，需要同时在 Agent 配置中设置 `repository` 并在 Harbor 命令中添加 `--ek repository=/testbed`。`task-timeout` 必须比任务的 Harbor Agent 超时至少短 120 秒，并确保 Harbor 的超时覆盖设置不会缩短这一余量。正式评分与模型自述完成分开解释；这张 ticket 不执行真实模型试跑。Harbor 的 agent 目录包含 `source.tar`（包含当次未提交源码）、`aster-manifest.json`、`model.patch`、事件、主子会话、命令日志及完整性报告。源码包和任务产物应按项目数据敏感度保护。重新运行前先重新生成预检清单，避免源码、数据集或镜像变更造成配置漂移。
 
 可重复运行真实镜像的受控验收（任务必须包含上述 `package.json` 和 `node_modules`）：
 
@@ -61,4 +61,6 @@ ASTER_HARBOR_TEST_SITE_PACKAGES="$SITE_PACKAGES" \
 
 `aster-result.json` 中的 `patch_sha256` 是导出的 `model.patch` 的 SHA-256；没有完整导出时为 `null`。
 
-当前限制：`workspace_bytes` 限制初始快照与依赖捕获，不是容器文件系统硬配额；Harbor Docker 后端也没有执行任务的 `storage_mb` 硬配额。仅在具备外部磁盘配额的环境运行，不能把这项限制视作已实施。
+后端使用只读容器根文件系统和多个有大小限制的临时文件系统。任务镜像的仓库会先复制到有界空间，Harbor 日志不绑定到宿主；清单的 `storage_limits_mb` 记录各空间的上限。`workspace_bytes` 仍只限制初始快照与依赖捕获。临时文件系统占用容器内存，因此即使尚未用完磁盘配额，也可能先达到任务的内存限制；各目录之间也不能共享未用配额。这与官方磁盘型环境不同，不能据此声称榜单可比。环境要求任务显式配置内存和至少 2128 MiB 存储，且只支持预构建的单容器镜像。
+
+日志空间固定为 16 MiB，单次文件或目录归档导出上限为 64 MiB；超出时会失败而不会覆盖已有宿主产物。任务仓库和 `/tmp` 允许运行程序，其余临时挂载禁止执行；任务仓库之外的根文件系统只读。

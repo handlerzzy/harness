@@ -35,14 +35,24 @@ def test_harbor_single_task_includes_integrated_worker(tmp_path: Path) -> None:
                 spec = ("write", {"path": "aster-worker-check.txt", "content": "worker\n"})
             if not child:
                 actions = {
-                    1: ("read", {"path": "package.json"}),
-                    2: ("bash", {"command": "test -f package.json && test -d node_modules"}),
-                    3: ("write", {"path": "aster-parent-check.txt", "content": "parent\n"}),
-                    4: ("subagent", {"task": "Write aster-worker-check.txt"}),
-                    5: ("wait_child", {"timeout": 30}),
+                    1: (
+                        "bash",
+                        {
+                            "command": "dd if=/dev/zero of=/logs/agent/quota-probe bs=1M count=1 2>/dev/null && "
+                            "{ if dd if=/dev/zero of=/logs/agent/quota-probe bs=1M count=24 "
+                            "2>/tmp/aster-quota-error; then echo ASTER_QUOTA_UNBOUNDED; "
+                            "elif grep -q 'No space left' /tmp/aster-quota-error; then echo ASTER_QUOTA_BOUNDED; "
+                            "fi; }; rm -f /logs/agent/quota-probe /tmp/aster-quota-error"
+                        },
+                    ),
+                    2: ("read", {"path": "package.json"}),
+                    3: ("bash", {"command": "test -f package.json && test -d node_modules"}),
+                    4: ("write", {"path": "aster-parent-check.txt", "content": "parent\n"}),
+                    5: ("subagent", {"task": "Write aster-worker-check.txt"}),
+                    6: ("wait_child", {"timeout": 30}),
                 }
                 spec = actions.get(turn)
-                if turn == 6:
+                if turn == 7:
                     for message in payload["messages"]:
                         if message.get("role") != "tool":
                             continue
@@ -170,6 +180,9 @@ def test_harbor_single_task_includes_integrated_worker(tmp_path: Path) -> None:
         patch = (agent / "model.patch").read_text()
         assert "aster-parent-check.txt" in patch and "aster-worker-check.txt" in patch
         assert status["patch_sha256"] == hashlib.sha256((agent / "model.patch").read_bytes()).hexdigest()
+        session = json.loads((agent / "session.json").read_text())
+        probe = next(entry["message"] for entry in session if entry.get("message", {}).get("toolCallId") == "parent-1")
+        assert "ASTER_QUOTA_BOUNDED" in probe["details"]["output"]
         assert list((agent / "child-sessions").glob("*.json"))
         assert (agent / "source.tar").is_file()
         assert json.loads((agent / "aster-manifest.json").read_text())["reported_models"] == ["controlled-returned"]
@@ -193,3 +206,84 @@ def test_harbor_single_task_includes_integrated_worker(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.skipif(not os.getenv("ASTER_HARBOR_TEST_TASK"), reason="Harbor task image not configured")
+def test_harbor_rejects_image_with_unbounded_volume(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    image = "aster-volume-test-" + secrets.token_hex(8)
+    base = (
+        "ghcr.io/scaleapi/swe-bench_pro-v2@"
+        "sha256:59acd02e331ac2cd1fb9f3d4d72e8922b01b4e7c1dc1e9130c3cd2cf44c9786d"
+    )
+    subprocess.run(
+        ["docker", "build", "--pull=false", "-q", "-t", image, "-"],
+        input=f"FROM {base}\nVOLUME /aster-unbounded\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=300,
+    )
+    try:
+        task = tmp_path / "task"
+        (task / "environment").mkdir(parents=True)
+        (task / "instruction.md").write_text("No work required.\n")
+        (task / "environment" / "Dockerfile").write_text(f"FROM {image}\n")
+        (task / "task.toml").write_text(
+            f'[environment]\ndocker_image = "{image}"\ncpus = 1\nmemory_mb = 4096\nstorage_mb = 10240\n'
+        )
+        output = tmp_path / "jobs"
+        env = dict(os.environ, PYTHONPATH=f"{root / 'src'}:{root / 'evaluation/harbor'}")
+        subprocess.run(
+            [
+                "harbor", "run", "-p", str(task), "-e", "offline_docker:OfflineDockerEnvironment", "-a", "nop",
+                "--disable-verification", "-o", str(output), "--job-name", "volume", "-y",
+            ],
+            env=env,
+            capture_output=True,
+            timeout=300,
+            check=True,
+        )
+        trial = json.loads(next(output.glob("volume/*/result.json")).read_text())
+        assert "unexpected writable mount" in trial["exception_info"]["exception_message"]
+    finally:
+        subprocess.run(["docker", "image", "rm", image], capture_output=True, check=False, timeout=60)
+
+
+@pytest.mark.skipif(not os.getenv("ASTER_HARBOR_TEST_TASK"), reason="Harbor task image not configured")
+def test_harbor_file_export_preserves_existing_host_artifact(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    (tmp_path / "export_probe.py").write_text(
+        "from harbor.agents.base import BaseAgent\n"
+        "class ExportProbe(BaseAgent):\n"
+        "    @staticmethod\n"
+        "    def name(): return 'export-probe'\n"
+        "    def version(self): return '1'\n"
+        "    async def setup(self, environment): pass\n"
+        "    async def run(self, instruction, environment, context):\n"
+        "        self.logs_dir.mkdir(parents=True, exist_ok=True)\n"
+        "        target = self.logs_dir / 'existing.txt'\n"
+        "        target.write_text('preserved')\n"
+        "        result = await environment.exec('printf changed > /tmp/export-probe')\n"
+        "        if result.return_code: raise RuntimeError('probe setup failed')\n"
+        "        try:\n"
+        "            await environment.download_file('/tmp/export-probe', target)\n"
+        "        except FileExistsError:\n"
+        "            pass\n"
+        "        context.metadata = {'existing': target.read_text()}\n"
+    )
+    output = tmp_path / "jobs"
+    env = dict(os.environ, PYTHONPATH=f"{tmp_path}:{root / 'src'}:{root / 'evaluation/harbor'}")
+    subprocess.run(
+        [
+            "harbor", "run", "-p", env["ASTER_HARBOR_TEST_TASK"], "-e", "offline_docker:OfflineDockerEnvironment",
+            "-a", "export_probe:ExportProbe", "--disable-verification", "-o", str(output), "--job-name", "export", "-y",
+        ],
+        env=env,
+        capture_output=True,
+        timeout=300,
+        check=True,
+    )
+    trial = json.loads(next(output.glob("export/*/result.json")).read_text())
+    assert trial["exception_info"] is None
+    assert trial["agent_result"]["metadata"]["existing"] == "preserved"

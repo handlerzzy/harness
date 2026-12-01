@@ -124,6 +124,8 @@ class AsterAgent(BaseAgent):
         task = environment.environment_dir.parent
         if type(environment).__module__ != "offline_docker" or type(environment).__name__ != "OfflineDockerEnvironment":
             raise ValueError("Aster requires its offline Docker environment")
+        if getattr(environment, "repository", None) != self.runtime_config["repository"]:
+            raise ValueError("task repository differs from the bounded environment")
         trial_config = json.loads(environment.trial_paths.config_path.read_text())
         if trial_config.get("agent", {}).get("env"):
             raise ValueError("offline Docker does not accept task or agent environment variables")
@@ -189,7 +191,7 @@ class AsterAgent(BaseAgent):
             await environment.upload_dir(self.site_packages, _REMOTE + "/site")
         result = await environment.exec(
             command=(
-                f"tar -xf {_REMOTE}/source.tar -C {_REMOTE}/source && "
+                f"tar --no-same-owner -xf {_REMOTE}/source.tar -C {_REMOTE}/source && "
                 f"PYTHONPATH={_REMOTE}/site {_REMOTE}/python/bin/python3.12 -c "
                 "'import tarfile,httpx,jsonschema,pathspec,yaml; assert hasattr(tarfile, \"data_filter\")' && "
                 "git --version"
@@ -197,7 +199,8 @@ class AsterAgent(BaseAgent):
             timeout_sec=120,
         )
         if result.return_code:
-            raise ValueError("task environment lacks the required Python dependencies or Git")
+            detail = ((result.stdout or "") + (result.stderr or ""))[-4000:].replace(self.api_key, "[redacted]")
+            raise ValueError("task environment lacks the required Python dependencies or Git: " + detail)
         manifest = {
             **self.input_manifest,
             "adapter_sha256": self.adapter_hash,
@@ -210,7 +213,8 @@ class AsterAgent(BaseAgent):
             "environment_class": type(environment).__module__ + "." + type(environment).__qualname__,
             "harbor_context_id": str(self.context_id) if self.context_id else None,
             "actual_network_policy": "no-network; host mailbox relay",
-            "storage_limit_scope": "workspace snapshot limit only; no container filesystem quota",
+            "storage_limit_scope": "read-only root; bounded tmpfs, shared with task memory",
+            "storage_limits_mb": environment.storage_limits,
             "reported_models": None,
         }
         data = json.dumps(manifest, ensure_ascii=True, indent=2)
