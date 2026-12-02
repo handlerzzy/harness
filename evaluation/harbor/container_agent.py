@@ -1,4 +1,4 @@
-"""Run the full repository task in a Harbor environment with an offline relay."""
+"""Run the complete coding agent in Harbor, connecting directly to its model."""
 
 from __future__ import annotations
 
@@ -6,92 +6,49 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 import signal
 import subprocess
-import threading
-import time
-import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import httpx
 
 from aster_harness import TaskConfig, start_task
 from aster_harness._task_worktree import capture_git
 
 
-class MailboxServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, mailbox: Path, timeout: int) -> None:
-        self.mailbox = mailbox
-        self.timeout = timeout
-        super().__init__(("127.0.0.1", 0), MailboxHandler)
-
-
-class MailboxHandler(BaseHTTPRequestHandler):
-    server: MailboxServer
-
-    def log_message(self, *args: object) -> None:
-        pass
-
-    def do_POST(self) -> None:
-        if self.path != "/v1/chat/completions":
-            self.send_error(404)
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "-1"))
-        except ValueError:
-            length = -1
-        if not 0 <= length <= 32 * 1024 * 1024:
-            self.send_error(413)
-            return
-        data = self.rfile.read(length)
-        name = uuid.uuid4().hex
-        pending = self.server.mailbox / (name + ".tmp")
-        pending.write_bytes(data)
-        pending.rename(self.server.mailbox / (name + ".request"))
-        result = self.server.mailbox / (name + ".response")
-        deadline = time.monotonic() + self.server.timeout
-        while not result.is_file() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if not result.is_file():
-            self.send_error(504)
-            return
-        raw = result.read_bytes()
-        result.unlink(missing_ok=True)
-        try:
-            status, body = raw.split(b"\n", 1)
-            code = int(status)
-            if not 100 <= code <= 599:
-                raise ValueError("invalid relay status")
-        except ValueError:
-            self.send_error(502)
-            return
-        self.send_response(code)
-        self.send_header("Content-Type", "text/event-stream" if code == 200 else "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+def gitlinks(repository: str) -> tuple[bytes, ...]:
+    entries = subprocess.run(
+        ["git", "-C", repository, "ls-files", "--stage", "-z"],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    ).stdout
+    return tuple(entry for entry in entries.split(b"\0") if entry.startswith(b"160000 "))
 
 
 async def run(config_path: Path, instruction_path: Path) -> int:
     config = json.loads(await asyncio.to_thread(config_path.read_text))
-    mailbox = Path(config["mailbox"])
-    await asyncio.to_thread(mailbox.mkdir, parents=True, exist_ok=False)
-    server = MailboxServer(mailbox, config["request_timeout"])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     logs = Path(config["logs_dir"])
     await asyncio.to_thread(logs.mkdir, parents=True, exist_ok=True)
-    task = None
+    client = httpx.AsyncClient(timeout=config["request_timeout"], follow_redirects=False)
     try:
+        baseline_gitlinks = await asyncio.to_thread(gitlinks, config["repository"])
+        instruction = await asyncio.to_thread(instruction_path.read_text)
+        source_location = f'A code repository is available in the `{config["repository"]}` directory.'
+        if instruction.startswith(source_location):
+            instruction = instruction.replace(
+                source_location, "A code repository is available in your current working directory.", 1
+            )
         task = await start_task(
             TaskConfig(
                 repository=Path(config["repository"]),
                 storage_dir=Path(config["storage"]),
-                goal=await asyncio.to_thread(instruction_path.read_text),
-                api_key="aster-relay-placeholder",
-                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                goal=instruction,
+                api_key=os.environ["ASTER_API_KEY"],
+                base_url=config["base_url"],
+                http_client=client,
                 model_id=config["model_id"],
                 provider=config["provider"],
                 thinking_level=config["thinking_level"],
@@ -111,6 +68,7 @@ async def run(config_path: Path, instruction_path: Path) -> int:
                 max_repeated_tool_failures=config["max_repeated_tool_failures"],
                 worker_include_paths=tuple(config["worker_include_paths"]),
                 runtime_dependency_paths=tuple(config["runtime_dependency_paths"]),
+                allow_empty_submodules=True,
                 verification_command=config["verification_command"],
             )
         )
@@ -131,16 +89,34 @@ async def run(config_path: Path, instruction_path: Path) -> int:
             path = source_dir / name
             if path.is_dir():
                 shutil.copytree(path, logs / name)
+        failure_class = {
+            "completed": None,
+            "cancelled": "cancelled",
+            "deadline": "resource_stop",
+            "budget_exhausted": "resource_stop",
+            "cleanup_error": "environment",
+        }.get(result.reason, "unknown")
+        if (
+            result.reason == "failed"
+            and result.error
+            and result.error.startswith("Chat Completions HTTP ")
+            and not result.error.startswith(("Chat Completions HTTP 502:", "Chat Completions HTTP 504:"))
+        ):
+            failure_class = "model_service"
         status = {
             "task_id": result.task_id,
+            "failure_class": failure_class,
             "reason": result.reason,
             "patch_complete": result.patch_complete,
+            "patch_error": result.patch_error,
             "patch_sha256": None,
             "trace_complete": result.trace_complete,
+            "stop_reason": result.stop_reason,
+            "resources_released": result.resources_released,
             "verification": result.verification,
             "error": result.error,
         }
-        if result.patch and result.patch_complete:
+        if result.patch:
             patch = result.patch.read_bytes()
             before = result.baseline_sha256
             after = hashlib.sha256(
@@ -149,13 +125,15 @@ async def run(config_path: Path, instruction_path: Path) -> int:
                     Path(config["repository"]),
                     config["workspace_bytes"],
                     tuple(config["worker_include_paths"]),
+                    (),
+                    True,
                 )
             ).hexdigest()
-            if before != after:
+            if before != after or baseline_gitlinks != await asyncio.to_thread(gitlinks, config["repository"]):
                 raise ValueError("task repository changed while the agent ran")
             (logs / "model.patch").write_bytes(patch)
             status["patch_sha256"] = hashlib.sha256(patch).hexdigest()
-            if patch:
+            if patch and result.patch_complete:
                 for flags in (("--check",), ()):
                     completed = await asyncio.to_thread(
                         subprocess.run,
@@ -166,12 +144,27 @@ async def run(config_path: Path, instruction_path: Path) -> int:
                     )
                     if completed.returncode:
                         raise ValueError("task patch could not be applied to the task repository")
+        reported: set[str] = set()
+
+        def collect_models(value: object) -> None:
+            if isinstance(value, dict):
+                model = value.get("responseModel")
+                if isinstance(model, str):
+                    reported.add(model)
+                for child in value.values():
+                    collect_models(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect_models(child)
+
+        for path in [logs / "session.json", *sorted((logs / "child-sessions").glob("*.json"))]:
+            if path.is_file():
+                collect_models(json.loads(path.read_text()))
+        status["reported_models"] = sorted(reported) or None
         (logs / "aster-result.json").write_text(json.dumps(status, indent=2))
         return 0 if result.reason == "completed" and result.patch_complete else 1
     finally:
-        await asyncio.to_thread(server.shutdown)
-        server.server_close()
-        thread.join(timeout=5)
+        await client.aclose()
 
 
 def main() -> int:

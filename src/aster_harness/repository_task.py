@@ -122,6 +122,7 @@ class TaskConfig:
     max_repeated_tool_failures: int = 3
     worker_include_paths: tuple[str, ...] = ()
     runtime_dependency_paths: tuple[str, ...] = ()
+    allow_empty_submodules: bool = False
     worker_capacity: int = 2
 
 
@@ -157,6 +158,7 @@ class TaskResult:
     approval_wait_seconds: float = 0
     agent_id: str | None = None
     run_id: str | None = None
+    budget_breakdown: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
     observability: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": False,
@@ -1574,6 +1576,7 @@ class RepositoryTask:
             logs=tuple(logs),
             logs_error=logs_error,
             budget=self._budget.snapshot(),
+            budget_breakdown=self._budget.breakdown(),
             stop_reason=self._stop_reason,
             resources_released=reason != "cleanup_error",
             child_reports=self._child_reports,
@@ -1617,7 +1620,9 @@ async def start_task(config: TaskConfig) -> RepositoryTask:
     """Start a task from an explicitly selected source directory."""
     source, storage = _validate(config)
     if config.image is None:
-        archive = await asyncio.to_thread(capture_git, source, config.workspace_bytes, config.worker_include_paths)
+        archive = await asyncio.to_thread(
+            capture_git, source, config.workspace_bytes, config.worker_include_paths, (), config.allow_empty_submodules
+        )
     else:
         archive = await asyncio.to_thread(_archive_source, source, config.workspace_bytes)
     if config.api_key and config.api_key.encode() in archive:

@@ -589,6 +589,7 @@ class Workers(Delegation):
                         http_client=cfg.http_client,
                         task_budget=task._budget,
                         task_agent=f"child-{self.child_sequence}",
+                        task_usage_agent=worker_id,
                         stream_max_retries=cfg.stream_max_retries,
                         retry_base_delay_ms=500,
                         max_retry_delay_ms=10000,

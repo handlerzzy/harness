@@ -389,7 +389,9 @@ def stream_chat_completions(
             budget = options.get("taskBudget")
             attempt_payload = copy.deepcopy(payload)
             if budget is not None:
-                reservation = budget.reserve(attempt_payload)
+                reservation = budget.reserve(
+                    attempt_payload, agent=options.get("taskUsageAgent") or "unknown", retry=attempt > 0
+                )
             published = False
             retryable_response = True
             response_headers = httpx.Headers()

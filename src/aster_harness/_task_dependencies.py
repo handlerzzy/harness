@@ -29,7 +29,7 @@ def _fingerprint(root: Path, limit: int, secret: bytes) -> tuple[str, int]:
                 target = os.readlink(item)
                 if secret in os.fsencode(target):
                     raise ValueError("runtime dependency link contains the model credential")
-                if os.path.isabs(target) or not item.resolve(strict=True).is_relative_to(root):
+                if os.path.isabs(target) or not item.resolve(strict=False).is_relative_to(root):
                     raise ValueError("runtime dependency symlink escapes its directory")
                 digest.update(os.fsencode(target) + b"\0")
             elif stat.S_ISREG(info.st_mode):

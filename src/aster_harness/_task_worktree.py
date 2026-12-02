@@ -57,7 +57,13 @@ def archive_paths(archive: bytes) -> tuple[str, ...]:
         return tuple(member.name for member in source if member.isfile())
 
 
-def capture_git(root: Path, limit: int, includes: tuple[str, ...] = (), baseline_paths: tuple[str, ...] = ()) -> bytes:
+def capture_git(
+    root: Path,
+    limit: int,
+    includes: tuple[str, ...] = (),
+    baseline_paths: tuple[str, ...] = (),
+    allow_empty_submodules: bool = False,
+) -> bytes:
     """Two complete reads plus Git-state checks detect unstable source captures."""
     if Path(os.fsdecode(_git(root, "rev-parse", "--show-toplevel")).strip()).resolve() != root:
         raise ValueError("repository must be the Git worktree root")
@@ -69,7 +75,7 @@ def capture_git(root: Path, limit: int, includes: tuple[str, ...] = (), baseline
     ):
         raise ValueError("sparse checkouts are unsupported")
 
-    def git_state() -> tuple[bytes, bytes]:
+    def git_state() -> tuple[bytes, bytes, frozenset[bytes]]:
         # Include metadata, not merely status summaries: staged blobs may change
         # without changing a file's porcelain status.
         state = (
@@ -81,17 +87,40 @@ def capture_git(root: Path, limit: int, includes: tuple[str, ...] = (), baseline
         state += _git(root, "rev-parse", "--verify", "HEAD")
         state += (gitdir / "index").read_bytes() if (gitdir / "index").exists() else b""
         entries = _git(root, "ls-files", "--stage", "-z")
+        empty_submodules: set[bytes] = set()
         for entry in entries.split(b"\0"):
-            if entry and (entry.startswith(b"160000 ") or entry.split(b"\t")[0].split()[-1] != b"0"):
+            if not entry:
+                continue
+            if entry.split(b"\t")[0].split()[-1] != b"0":
                 raise ValueError("submodules and unmerged indexes are unsupported")
+            if entry.startswith(b"160000 "):
+                name = entry.split(b"\t", 1)[1]
+                relative = Path(os.fsdecode(name))
+                item = root / relative
+                if (
+                    not allow_empty_submodules
+                    or relative.is_absolute()
+                    or ".." in relative.parts
+                    or any(parent.is_symlink() for parent in [item, *list(item.parents)[: len(relative.parts) - 1]])
+                    or (item.exists() and (not item.is_dir() or any(item.iterdir())))
+                ):
+                    raise ValueError("submodules and unmerged indexes are unsupported")
+                empty_submodules.add(name)
         names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
-        return state + entries, names
+        return state + entries, names, frozenset(empty_submodules)
 
     def read() -> tuple[bytes, bytes]:
-        state, raw_names = git_state()
-        names = (set(raw_names.split(b"\0")) | {os.fsencode(name) for name in baseline_paths}) - {b""}
+        state, raw_names, empty_submodules = git_state()
+        names = (
+            (set(raw_names.split(b"\0")) | {os.fsencode(name) for name in baseline_paths}) - {b""} - empty_submodules
+        )
         for pattern in includes:
             relative = Path(pattern)
+            if any(
+                relative == Path(os.fsdecode(name)) or relative in Path(os.fsdecode(name)).parents
+                for name in empty_submodules
+            ):
+                raise ValueError("include paths cannot contain an uninitialized submodule")
             if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts or not relative.parts:
                 raise ValueError("include paths must be explicit repository-relative paths outside .git")
             item = root / relative
@@ -162,7 +191,9 @@ def capture_git(root: Path, limit: int, includes: tuple[str, ...] = (), baseline
                 archive.addfile(info, io.BytesIO(content))
                 if buffer.tell() > limit + 8 * 1024**2:
                     raise ValueError("repository archive exceeds workspace limit")
-        if git_state() != (state, raw_names) or any(signature(item) != value for item, value in observed.items()):
+        if git_state() != (state, raw_names, empty_submodules) or any(
+            signature(item) != value for item, value in observed.items()
+        ):
             raise ValueError("repository changed during baseline capture; retry")
         return state + raw_names + repr(observed).encode(), buffer.getvalue()
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 import httpx
 
@@ -84,6 +85,50 @@ async def test_dependency_symlink_cannot_escape_snapshot(tmp_path):
     assert result.reason == "failed"
     assert "symlink escapes" in result.error
     assert not called
+
+
+async def test_task_preserves_dangling_links_within_dependencies(tmp_path):
+    source = repository(tmp_path)
+    dependencies = source / "ignored-deps"
+    dependencies.mkdir()
+    (dependencies / "link.txt").symlink_to("missing/file.txt")
+
+    calls = 0
+
+    def respond(_request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return tool("bash", {"command": "readlink ignored-deps/link.txt > link-target.txt"}, "check-link")
+        return done("finished")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client, runtime_dependency_paths=("ignored-deps",)))
+        result = await asyncio.wait_for(task.result(), 30)
+
+    assert result.reason == "completed", result.error
+    assert (result.workspace / "link-target.txt").read_text() == "missing/file.txt\n"
+
+
+async def test_task_can_restore_directory_permissions_without_lchmod(tmp_path, monkeypatch):
+    source = repository(tmp_path)
+    (source / "directory").mkdir()
+    (source / "directory" / "file.txt").write_text("content\n")
+    process = await asyncio.create_subprocess_exec("git", "-C", str(source), "add", "directory/file.txt")
+    assert await process.wait() == 0
+    chmod = os.chmod
+
+    def no_lchmod(path, mode, *, follow_symlinks=True):
+        if not follow_symlinks:
+            raise NotImplementedError("chmod: follow_symlinks unavailable on this platform")
+        return chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", no_lchmod)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: done("finished"))) as client:
+        task = await start_task(config(source, tmp_path, client))
+        result = await asyncio.wait_for(task.result(), 30)
+    assert result.reason == "completed", result.error
+    assert (result.workspace / "directory" / "file.txt").read_text() == "content\n"
 
 
 async def test_dependency_directories_share_the_configured_size_limit(tmp_path):

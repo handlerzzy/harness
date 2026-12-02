@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def test_preflight_reports_missing_model_settings_without_leaking_secrets(tmp_path: Path) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("ASTER_")}
@@ -93,15 +95,18 @@ def test_preflight_requires_explicit_resource_limits(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-def test_preflight_identifies_real_task_and_image_without_exposing_key(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pinned", [True, False])
+def test_preflight_uses_task_image_without_querying_local_docker(tmp_path: Path, pinned: bool) -> None:
     import json
     import uuid
 
     dataset = tmp_path / "dataset"
     task = dataset / "tasks" / "example"
+    digest = "0123456789abcdef" * 4
+    image = "example@sha256:" + digest if pinned else "example:fixed"
     (task / "environment").mkdir(parents=True)
     (task / "instruction.md").write_text("Implement the task")
-    (task / "task.toml").write_text('[environment]\ndocker_image = "example:fixed"\n')
+    (task / "task.toml").write_text(f'[environment]\ndocker_image = "{image}"\n')
     (task / "environment" / "Dockerfile").write_text("FROM example:fixed\n")
     subprocess.run(["git", "init", "-q", str(dataset)], check=True)
     subprocess.run(["git", "-C", str(dataset), "add", "."], check=True)
@@ -116,12 +121,7 @@ def test_preflight_identifies_real_task_and_image_without_exposing_key(tmp_path:
     harbor.write_text("#!/bin/sh\necho 0.22.0\n")
     harbor.chmod(0o755)
     docker = bin_dir / "docker"
-    digest = "0123456789abcdef" * 4
-    docker.write_text(
-        '#!/bin/sh\nif [ "$1" = info ]; then echo 29; else echo \'[{"RepoDigests":["example@sha256:'
-        + digest
-        + "\"]}]'; fi\n"
-    )
+    docker.write_text("#!/bin/sh\necho 'Local Docker must not be queried' >&2\nexit 99\n")
     docker.chmod(0o755)
     credential = uuid.uuid4().hex
     env = {
@@ -167,7 +167,8 @@ def test_preflight_identifies_real_task_and_image_without_exposing_key(tmp_path:
     assert manifest["dataset_commit"] == commit
     assert manifest["model_id"] == "controlled"
     assert manifest["task"] == "tasks/example"
-    assert manifest["image_digest"] == "example@sha256:" + digest
+    assert manifest["image"] == image
+    assert manifest["image_digest"] == (image if pinned else None)
     assert manifest["ready_to_run"] is False
     assert len(manifest["source_sha256"]) == 64
     assert not (tmp_path / "out").exists()

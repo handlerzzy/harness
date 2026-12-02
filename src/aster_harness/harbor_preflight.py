@@ -84,7 +84,7 @@ def main() -> int:
             raise ValueError("Output must be outside the task directory")
         if output.exists():
             raise ValueError("Output already exists")
-        for command in ("git", "docker", "harbor"):
+        for command in ("git", "harbor"):
             if not shutil.which(command):
                 raise ValueError(f"Required command is unavailable: {command}")
         with (task / "task.toml").open("rb") as stream:
@@ -96,24 +96,7 @@ def main() -> int:
         if not isinstance(image, str) or not image:
             raise ValueError("task.toml must declare environment.docker_image")
         harbor_version = _command("harbor", "--version")
-        _command("docker", "info", "--format", "{{.ServerVersion}}")
-        image_data = json.loads(_command("docker", "image", "inspect", image))
-        if not isinstance(image_data, list) or len(image_data) != 1:
-            raise ValueError("Docker image inspection returned an invalid result")
-        digest_list = image_data[0].get("RepoDigests") or []
-        repository = image.split("@", 1)[0]
-        if repository.rfind(":") > repository.rfind("/"):
-            repository = repository.rsplit(":", 1)[0]
-        digest = next(
-            (
-                d
-                for d in digest_list
-                if isinstance(d, str) and re.fullmatch(re.escape(repository) + r"@sha256:[0-9a-f]{64}", d)
-            ),
-            None,
-        )
-        if not digest:
-            raise ValueError("Docker image has no registry digest")
+        digest = image if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image) else None
         dataset_root = Path(_command("git", "-C", str(task), "rev-parse", "--show-toplevel"))
         dataset_commit = _command("git", "-C", str(task), "rev-parse", "HEAD")
         relative = task.relative_to(dataset_root)
@@ -141,6 +124,7 @@ def main() -> int:
                 "credentials isolation",
                 "agent integration",
                 "source snapshot retention",
+                "provider image resolution when the task uses a mutable image tag",
             ],
             "task": str(relative),
             "dataset_commit": dataset_commit,

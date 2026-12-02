@@ -25,4 +25,8 @@ def extract_task_archive(archive: tarfile.TarFile, destination: Path) -> None:
             raise ValueError("archive directory is not a contained directory")
         directories[path] = member.mode & 0o777
     for path, mode in sorted(directories.items(), key=lambda item: len(item[0].parts), reverse=True):
-        os.chmod(path, mode, follow_symlinks=False)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)

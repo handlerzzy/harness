@@ -32,8 +32,24 @@ class TaskBudget:
         self.cache_read_tokens = 0
         self.cache_miss_tokens = 0
         self.cache_usage_attempts = 0
+        self._by_agent: dict[str, dict[str, int]] = {}
+        self._by_retry: dict[str, dict[str, int]] = {}
 
-    def reserve(self, payload: dict[str, Any]) -> tuple[int, int]:
+    def _record(self, agent: str, retry: bool, before: dict[str, int]) -> None:
+        after = self.snapshot()
+        for groups, name in ((self._by_agent, agent), (self._by_retry, "retry" if retry else "initial")):
+            bucket = groups.setdefault(name, {})
+            for key, value in after.items():
+                if key not in {"max_attempts", "token_limit"}:
+                    bucket[key] = bucket.get(key, 0) + value - before[key]
+
+    def breakdown(self) -> dict[str, dict[str, dict[str, int]]]:
+        return {
+            "by_agent": {agent: dict(values) for agent, values in self._by_agent.items()},
+            "by_retry": {name: dict(values) for name, values in self._by_retry.items()},
+        }
+
+    def reserve(self, payload: dict[str, Any], *, agent: str = "unknown", retry: bool = False) -> tuple[int, int, str, bool]:
         if self.stopped:
             raise BudgetExhausted("task stopped")
         # UTF-8 bytes are a conservative, reproducible proxy; this is not billing.
@@ -47,16 +63,19 @@ class TaskBudget:
         if self.attempts >= self.max_attempts or output < 1:
             self.on_stop()
             raise BudgetExhausted("task model budget exhausted")
+        before = self.snapshot()
         payload[output_key] = output
         self.attempts += 1
         self.charged += input_tokens + output
         self.inflight_attempts += 1
         self.inflight_tokens += input_tokens + output
+        self._record(agent, retry, before)
         self.on_update()
-        return input_tokens, output
+        return input_tokens, output, agent, retry
 
-    def settle(self, reservation: tuple[int, int], usage: dict[str, Any] | None) -> None:
-        estimated_input, reserved_output = reservation
+    def settle(self, reservation: tuple[int, int, str, bool], usage: dict[str, Any] | None) -> None:
+        estimated_input, reserved_output, agent, retry = reservation
+        before = self.snapshot()
         self.charged -= estimated_input + reserved_output
         self.inflight_attempts -= 1
         self.inflight_tokens -= estimated_input + reserved_output
@@ -83,6 +102,7 @@ class TaskBudget:
             self.charged += reserved_output
         if not input_known or not output_known:
             self.unknown_attempts += 1
+        self._record(agent, retry, before)
         self.on_update()
 
     def snapshot(self) -> dict[str, int]:
