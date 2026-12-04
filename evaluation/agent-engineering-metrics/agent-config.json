@@ -1,0 +1,12 @@
+{
+  "provider": "openai-compatible",
+  "thinking_level": "high",
+  "stream_max_retries": 2,
+  "max_verification_repairs": 2,
+  "max_repeated_tool_failures": 3,
+  "worker_include_paths": [],
+  "runtime_dependency_paths": [],
+  "verification_command": null,
+  "request_timeout": 120,
+  "repository": "/app"
+}

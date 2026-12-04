@@ -1,0 +1,279 @@
+{
+  "dataset_commit": "66f92766bba642462d4bbe5479e83f91f9211862",
+  "population": 642,
+  "seed": 20261204,
+  "algorithm": "Python random.Random: sort repositories and task IDs; sample four per repository in sorted repository order; sample six repositories with remaining tasks from sorted eligible repositories; sample one remaining task from each chosen repository in sorted order. Execution order: repository then task ID, lexicographically.",
+  "extra_repositories": [
+    "NodeBB/NodeBB",
+    "ansible/ansible",
+    "flipt-io/flipt",
+    "gravitational/teleport",
+    "protonmail/webclients",
+    "qutebrowser/qutebrowser"
+  ],
+  "distribution": {
+    "NodeBB/NodeBB": 5,
+    "ansible/ansible": 5,
+    "element-hq/element-web": 4,
+    "flipt-io/flipt": 5,
+    "future-architect/vuls": 4,
+    "gravitational/teleport": 5,
+    "internetarchive/openlibrary": 4,
+    "navidrome/navidrome": 4,
+    "protonmail/webclients": 5,
+    "qutebrowser/qutebrowser": 5,
+    "tutao/tutanota": 4
+  },
+  "tasks": [
+    {
+      "order": 1,
+      "repository": "NodeBB/NodeBB",
+      "task_id": "instance_NodeBB__NodeBB-00c70ce7b0541cfc94afe567921d7668cdc8f4ac-vnan"
+    },
+    {
+      "order": 2,
+      "repository": "NodeBB/NodeBB",
+      "task_id": "instance_NodeBB__NodeBB-0c81642997ea1d827dbd02c311db9d4976112cd4-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e"
+    },
+    {
+      "order": 3,
+      "repository": "NodeBB/NodeBB",
+      "task_id": "instance_NodeBB__NodeBB-0e07f3c9bace416cbab078a30eae972868c0a8a3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e"
+    },
+    {
+      "order": 4,
+      "repository": "NodeBB/NodeBB",
+      "task_id": "instance_NodeBB__NodeBB-84e065752f6d7fbe5c08cbf50cb173ffb866b8fa-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e"
+    },
+    {
+      "order": 5,
+      "repository": "NodeBB/NodeBB",
+      "task_id": "instance_NodeBB__NodeBB-be43cd25974681c9743d424238b7536c357dc8d3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e"
+    },
+    {
+      "order": 6,
+      "repository": "ansible/ansible",
+      "task_id": "instance_ansible__ansible-34db57a47f875d11c4068567b9ec7ace174ec4cf-v1055803c3a812189a1133297f7f5468579283f86"
+    },
+    {
+      "order": 7,
+      "repository": "ansible/ansible",
+      "task_id": "instance_ansible__ansible-489156378c8e97374a75a544c7c9c2c0dd8146d1-v390e508d27db7a51eece36bb6d9698b63a5b638a"
+    },
+    {
+      "order": 8,
+      "repository": "ansible/ansible",
+      "task_id": "instance_ansible__ansible-5d253a13807e884b7ce0b6b57a963a45e2f0322c-v1055803c3a812189a1133297f7f5468579283f86"
+    },
+    {
+      "order": 9,
+      "repository": "ansible/ansible",
+      "task_id": "instance_ansible__ansible-d2f80991180337e2be23d6883064a67dcbaeb662-vba6da65a0f3baefda7a058ebbd0a8dcafb8512f5"
+    },
+    {
+      "order": 10,
+      "repository": "ansible/ansible",
+      "task_id": "instance_ansible__ansible-d9f1866249756efc264b00ff7497e92c11a9885f-v0f01c69f1e2528b935359cfe578530722bca2c59"
+    },
+    {
+      "order": 11,
+      "repository": "element-hq/element-web",
+      "task_id": "instance_element-hq__element-web-4c6b0d35add7ae8d58f71ea1711587e31081444b-vnan"
+    },
+    {
+      "order": 12,
+      "repository": "element-hq/element-web",
+      "task_id": "instance_element-hq__element-web-53a9b6447bd7e6110ee4a63e2ec0322c250f08d1-vnan"
+    },
+    {
+      "order": 13,
+      "repository": "element-hq/element-web",
+      "task_id": "instance_element-hq__element-web-72a8f8f03b1a01bb70ef8a5bb61759416991b32c-vnan"
+    },
+    {
+      "order": 14,
+      "repository": "element-hq/element-web",
+      "task_id": "instance_element-hq__element-web-aec454dd6feeb93000380523cbb0b3681c0275fd-vnan"
+    },
+    {
+      "order": 15,
+      "repository": "flipt-io/flipt",
+      "task_id": "instance_flipt-io__flipt-0b119520afca1cf25c470ff4288c464d4510b944"
+    },
+    {
+      "order": 16,
+      "repository": "flipt-io/flipt",
+      "task_id": "instance_flipt-io__flipt-84806a178447e766380cc66b14dee9c6eeb534f4"
+    },
+    {
+      "order": 17,
+      "repository": "flipt-io/flipt",
+      "task_id": "instance_flipt-io__flipt-b2170346dc37cf42fda1386cd630f24821ad2ac5"
+    },
+    {
+      "order": 18,
+      "repository": "flipt-io/flipt",
+      "task_id": "instance_flipt-io__flipt-b433bd05ce405837804693bebd5f4b88d87133c8"
+    },
+    {
+      "order": 19,
+      "repository": "flipt-io/flipt",
+      "task_id": "instance_flipt-io__flipt-e91615cf07966da41756017a7d571f9fc0fdbe80"
+    },
+    {
+      "order": 20,
+      "repository": "future-architect/vuls",
+      "task_id": "instance_future-architect__vuls-1832b4ee3a20177ad313d806983127cb6e53f5cf"
+    },
+    {
+      "order": 21,
+      "repository": "future-architect/vuls",
+      "task_id": "instance_future-architect__vuls-bff6b7552370b55ff76d474860eead4ab5de785a-v1151a6325649aaf997cd541ebe533b53fddf1b07"
+    },
+    {
+      "order": 22,
+      "repository": "future-architect/vuls",
+      "task_id": "instance_future-architect__vuls-cc63a0eccfdd318e67c0a6edeffc7bf09b6025c0"
+    },
+    {
+      "order": 23,
+      "repository": "future-architect/vuls",
+      "task_id": "instance_future-architect__vuls-fe8d252c51114e922e6836055ef86a15f79ad042"
+    },
+    {
+      "order": 24,
+      "repository": "gravitational/teleport",
+      "task_id": "instance_gravitational__teleport-007235446f85b1cbaef92664c3b3867517250f21"
+    },
+    {
+      "order": 25,
+      "repository": "gravitational/teleport",
+      "task_id": "instance_gravitational__teleport-46a13210519461c7cec8d643bfbe750265775b41"
+    },
+    {
+      "order": 26,
+      "repository": "gravitational/teleport",
+      "task_id": "instance_gravitational__teleport-6a14edcf1ff010172fdbac622d0a474ed6af46de"
+    },
+    {
+      "order": 27,
+      "repository": "gravitational/teleport",
+      "task_id": "instance_gravitational__teleport-b4e7cd3a5e246736d3fe8d6886af55030b232277"
+    },
+    {
+      "order": 28,
+      "repository": "gravitational/teleport",
+      "task_id": "instance_gravitational__teleport-b5d8169fc0a5e43fee2616c905c6d32164654dc6"
+    },
+    {
+      "order": 29,
+      "repository": "internetarchive/openlibrary",
+      "task_id": "instance_internetarchive__openlibrary-910b08570210509f3bcfebf35c093a48243fe754-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4"
+    },
+    {
+      "order": 30,
+      "repository": "internetarchive/openlibrary",
+      "task_id": "instance_internetarchive__openlibrary-b4f7c185ae5f1824ac7f3a18e8adf6a4b468459c-v08d8e8889ec945ab821fb156c04c7d2e2810debb"
+    },
+    {
+      "order": 31,
+      "repository": "internetarchive/openlibrary",
+      "task_id": "instance_internetarchive__openlibrary-c12943be1db80cf1114bc267ddf4f9933aca9b28-v2c55207218fb8a0138425cbf7d9675272e240b90"
+    },
+    {
+      "order": 32,
+      "repository": "internetarchive/openlibrary",
+      "task_id": "instance_internetarchive__openlibrary-d8162c226a9d576f094dc1830c4c1ffd0be2dd17-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c"
+    },
+    {
+      "order": 33,
+      "repository": "navidrome/navidrome",
+      "task_id": "instance_navidrome__navidrome-0130c6dc13438b48cf0fdfab08a89e357b5517c9"
+    },
+    {
+      "order": 34,
+      "repository": "navidrome/navidrome",
+      "task_id": "instance_navidrome__navidrome-3853c3318f67b41a9e4cb768618315ff77846fdb"
+    },
+    {
+      "order": 35,
+      "repository": "navidrome/navidrome",
+      "task_id": "instance_navidrome__navidrome-55730514ea59d5f1d0b8e3f8745569c29bdbf7b4"
+    },
+    {
+      "order": 36,
+      "repository": "navidrome/navidrome",
+      "task_id": "instance_navidrome__navidrome-97434c1789a6444b30aae5ff5aa124a96a88f504"
+    },
+    {
+      "order": 37,
+      "repository": "protonmail/webclients",
+      "task_id": "instance_protonmail__webclients-2f2f6c311c6128fe86976950d3c0c2db07b03921"
+    },
+    {
+      "order": 38,
+      "repository": "protonmail/webclients",
+      "task_id": "instance_protonmail__webclients-5d2576632037d655c3b6a28e98cd157f7e9a5ce1"
+    },
+    {
+      "order": 39,
+      "repository": "protonmail/webclients",
+      "task_id": "instance_protonmail__webclients-8be4f6cb9380fcd2e67bcb18cef931ae0d4b869c"
+    },
+    {
+      "order": 40,
+      "repository": "protonmail/webclients",
+      "task_id": "instance_protonmail__webclients-ac23d1efa1a6ab7e62724779317ba44c28d78cfd"
+    },
+    {
+      "order": 41,
+      "repository": "protonmail/webclients",
+      "task_id": "instance_protonmail__webclients-e7f3f20c8ad86089967498632ace73c1157a9d51"
+    },
+    {
+      "order": 42,
+      "repository": "qutebrowser/qutebrowser",
+      "task_id": "instance_qutebrowser__qutebrowser-0aa57e4f7243024fa4bba8853306691b5dbd77b3-v5149fcda2a9a6fe1d35dfed1bade1444a11ef271"
+    },
+    {
+      "order": 43,
+      "repository": "qutebrowser/qutebrowser",
+      "task_id": "instance_qutebrowser__qutebrowser-0fc6d1109d041c69a68a896db87cf1b8c194cef7-v2ef375ac784985212b1805e1d0431dc8f1b3c171"
+    },
+    {
+      "order": 44,
+      "repository": "qutebrowser/qutebrowser",
+      "task_id": "instance_qutebrowser__qutebrowser-233cb1cc48635130e5602549856a6fa4ab4c087f-v35616345bb8052ea303186706cec663146f0f184"
+    },
+    {
+      "order": 45,
+      "repository": "qutebrowser/qutebrowser",
+      "task_id": "instance_qutebrowser__qutebrowser-50efac08f623644a85441bbe02ab9347d2b71a9d-v9f8e9d96c85c85a605e382f1510bd08563afc566"
+    },
+    {
+      "order": 46,
+      "repository": "qutebrowser/qutebrowser",
+      "task_id": "instance_qutebrowser__qutebrowser-8cd06741bb56cdca49f5cdc0542da97681154315-v5149fcda2a9a6fe1d35dfed1bade1444a11ef271"
+    },
+    {
+      "order": 47,
+      "repository": "tutao/tutanota",
+      "task_id": "instance_tutao__tutanota-51818218c6ae33de00cbea3a4d30daac8c34142e-vc4e41fd0029957297843cb9dec4a25c7c756f029"
+    },
+    {
+      "order": 48,
+      "repository": "tutao/tutanota",
+      "task_id": "instance_tutao__tutanota-de49d486feef842101506adf040a0f00ded59519-v10a26bfb45a064b93f4fc044a0254925037b88f1"
+    },
+    {
+      "order": 49,
+      "repository": "tutao/tutanota",
+      "task_id": "instance_tutao__tutanota-f373ac3808deefce8183dad8d16729839cc330c1-v2939aa9f4356f0dc9f523ee5ce19d09e08ab979b"
+    },
+    {
+      "order": 50,
+      "repository": "tutao/tutanota",
+      "task_id": "instance_tutao__tutanota-f3ffe17af6e8ab007e8d461355057ad237846d9d-vbc0d9ba8f0071fbe982809910959a6ff8884dbbf"
+    }
+  ]
+}
