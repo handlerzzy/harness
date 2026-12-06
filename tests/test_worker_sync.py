@@ -4,13 +4,17 @@ import asyncio
 from pathlib import Path
 
 import httpx
+import pytest
 
 from aster_harness import start_task
 from tests.test_local_workers import config, done, repository, tool
 
 
-async def test_idle_worker_can_sync_parent_changes_before_continuing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("allow_links", [False, True])
+async def test_idle_worker_can_sync_parent_changes_before_continuing(tmp_path: Path, allow_links: bool) -> None:
     source = repository(tmp_path)
+    if allow_links:
+        (source / "link.txt").symlink_to("notes.txt")
     events: list[dict] = []
     notices: asyncio.Queue = asyncio.Queue()
     parent_step = 0
@@ -48,10 +52,12 @@ async def test_idle_worker_can_sync_parent_changes_before_continuing(tmp_path: P
             notices.put_nowait(event)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        task = await start_task(config(source, tmp_path, client))
+        task = await start_task(config(source, tmp_path, client, allow_contained_symlinks=allow_links))
         task.subscribe(observe)
         result = await asyncio.wait_for(task.result(), 120)
     assert result.reason == "completed", result.error
+    integration = next(e for e in events if e.get("toolCallId") == "integrate" and e["type"] == "tool_execution_end")
+    assert integration["result"]["details"]["status"] == "integrated"
     sync = next(e for e in events if e.get("toolCallId") == "sync" and e["type"] == "tool_execution_end")
     assert not sync["isError"], sync
     read = next(e for e in events if e.get("toolCallId") == "read-parent" and e["type"] == "child_tool_execution_end")

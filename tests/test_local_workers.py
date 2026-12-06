@@ -62,8 +62,11 @@ def done(text: str) -> httpx.Response:
     return httpx.Response(200, content=sse(chunk(text, finish="stop")))
 
 
-async def test_worker_continues_with_its_session_and_workspace(tmp_path: Path) -> None:
+@pytest.mark.parametrize("allow_links", [False, True])
+async def test_worker_continues_with_its_session_and_workspace(tmp_path: Path, allow_links: bool) -> None:
     source = repository(tmp_path)
+    if allow_links:
+        (source / "link.txt").symlink_to("notes.txt")
     events: list[dict] = []
     parent_count = 0
     worker_requests: list[dict] = []
@@ -97,7 +100,7 @@ async def test_worker_continues_with_its_session_and_workspace(tmp_path: Path) -
         return done("Finished")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        task = await start_task(config(source, tmp_path, client))
+        task = await start_task(config(source, tmp_path, client, allow_contained_symlinks=allow_links))
         task.subscribe(events.append)
         result = await asyncio.wait_for(task.result(), 20)
     assert result.reason == "completed", result.error
@@ -105,6 +108,7 @@ async def test_worker_continues_with_its_session_and_workspace(tmp_path: Path) -
     assert not continuation["isError"]
     reports = [json.loads(line) for line in result.child_reports.read_text().splitlines()]
     assert len(reports) == 2
+    assert all(report["patch_complete"] for report in reports)
     assert reports[0]["worker_id"] == reports[1]["worker_id"]
     assert reports[0]["run_id"] != reports[1]["run_id"]
     assert Path(reports[1]["workspace"]).joinpath("worker.txt").read_text() == "first"
@@ -806,6 +810,39 @@ async def test_unsupported_local_inputs_fail_before_model_execution(tmp_path: Pa
         with pytest.raises(ValueError):
             await start_task(config(source, tmp_path, client, **options))
     assert not requests
+
+
+async def test_opted_in_task_preserves_contained_symlink_and_exports_patch(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    (source / "link.txt").symlink_to("notes.txt")
+    calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return tool("write", {"path": "result.txt", "content": "delivered\n"}, "write-result")
+        return done("Finished")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        task = await start_task(config(source, tmp_path, client, allow_contained_symlinks=True))
+        result = await asyncio.wait_for(task.result(), 15)
+    assert result.reason == "completed", result.error
+    assert result.patch_complete and result.patch is not None
+    assert b"result.txt" in result.patch.read_bytes()
+    assert b"link.txt" not in result.patch.read_bytes()
+    assert result.baseline is not None
+    with tarfile.open(result.baseline) as baseline:
+        assert baseline.getmember("link.txt").issym()
+        assert baseline.getmember("link.txt").linkname == "notes.txt"
+
+
+async def test_opted_in_task_rejects_symlink_outside_workspace(tmp_path: Path) -> None:
+    source = repository(tmp_path)
+    (source / "escape").symlink_to("../outside")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: done("unexpected"))) as client:
+        with pytest.raises(ValueError, match="symlink escapes"):
+            await start_task(config(source, tmp_path, client, allow_contained_symlinks=True))
 
 
 async def test_changing_source_is_rejected_instead_of_delivering_a_mixed_baseline(tmp_path: Path) -> None:

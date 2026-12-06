@@ -8,7 +8,7 @@
 
 Agent 接入需要 Git、Harbor 0.22.0（Python 3.12）、含本项目运行依赖的 Python 3.12 环境及可复制的 Python 3.12 发行目录。项目要求的 Python 依赖版本见 `pyproject.toml`；复制的运行时和 site-packages 必须互相兼容且能在任务环境中运行。为任务使用干净的固定版本数据集 checkout，准备独立的输出目录。Git 忽略的任务文件只有显式指定才会进入工作副本；显式依赖会分别复制到主、子工作副本并计入工作区限制，不进入交付补丁。
 
-设置环境变量 `ASTER_API_KEY`、`ASTER_MODEL_ID`、`ASTER_BASE_URL`；model ID 必须从服务配置确认，不从展示名推断。运行以下命令前替换路径与所有限制值。预检仅检查输入并输出 JSON，不查询或配置本机 Docker；任务环境由 Harbor 启动。 对数据集给出的仓库目录提示，适配器将开头的源目录说明改为当前工作副本，避免任务直接修改原始仓库；其余题目原文保留。评测入口允许忽略没有内容且未初始化的 Git submodule，仍拒绝有内容的 submodule；交付补丁须能应用于原始任务仓库。镜像已在任务配置中固定为 digest 时记录该值；使用 tag 时 `image_digest` 为未知，不能假称镜像内容已固定。独立复验要求已知的不可变镜像 digest，后续由评测接入记录补齐，不能用可变 tag 伪装该证据。
+设置环境变量 `ASTER_API_KEY`、`ASTER_MODEL_ID`、`ASTER_BASE_URL`；model ID 必须从服务配置确认，不从展示名推断。运行以下命令前替换路径与所有限制值。预检仅检查输入并输出 JSON，不查询或配置本机 Docker；任务环境由 Harbor 启动。 对数据集给出的仓库目录提示，适配器将开头的源目录说明改为当前工作副本，避免任务直接修改原始仓库；其余题目原文保留。评测入口忽略 Git submodule 的内容（无论是否已初始化），只把超级项目中的 gitlink 当作不支持提交的工作区内容；子模块内的改动不会进入补丁，交付补丁仍须能应用于原始任务仓库。镜像已在任务配置中固定为 digest 时记录该值；使用 tag 时 `image_digest` 为未知，不能假称镜像内容已固定。独立复验要求已知的不可变镜像 digest，后续由评测接入记录补齐，不能用可变 tag 伪装该证据。
 
 ```sh
 export TASK=/path/to/dataset/v2/tasks/TASK
@@ -20,12 +20,14 @@ export PYTHONPATH="$PWD/src:$PWD/evaluation/harbor"
 # Permit its hostname, without scheme, path or port, using Harbor's official flag.
 export MODEL_HOST=$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["ASTER_BASE_URL"]).hostname)')
 python -m aster_harness.harbor_preflight --task "$TASK" --output "$OUTPUT" \
-  --context-window 131072 --max-tokens 4096 \
+  --context-window 128000 --max-tokens 8192 \
   --workspace-bytes 2000000000 --snapshot-bytes 2000000000 \
-  --output-bytes 10000000 --trace-bytes 10000000 \
+  --output-bytes 10000000 --trace-bytes 268435456 \
   --command-timeout 600 --task-timeout 2700 --max-model-attempts 200 \
   --token-budget 2000000 --worker-capacity 2 > /tmp/aster-input.json
 ```
+
+后续真实评测将 `trace_bytes` 固定为 256 MiB（268435456 字节），避免首轮 10 MB 轨迹上限过早打断任务；模型 token、请求次数和执行时间预算保持不变。该容量仍是有限上限，不保证永远不会截断。已完成试跑继续保留原配置与成绩；使用当前源码和上述新值生成新的 manifest，作为下一批配置记录，不修改旧清单。
 
 根据任务创建独立的 JSON 配置文件；下例仅供理解字段，路径和验证命令应按任务配置。`worker_include_paths` 用于捕获工作副本需要的 ignored 文件；`runtime_dependency_paths` 用于不进入补丁的大型 ignored 依赖目录，两者不可重叠。`verification_command` 为 `null` 时不执行额外验证。不要将密钥写入此文件。
 
@@ -69,7 +71,9 @@ ASTER_HARBOR_TEST_SITE_PACKAGES="$SITE_PACKAGES" \
   .venv/bin/pytest -q tests/test_harbor_e2e.py
 ```
 
-`aster-result.json` 中的 `patch_sha256` 是导出的 `model.patch` 的 SHA-256；没有完整导出时为 `null`。
+`aster-result.json` 中的 `patch_sha256` 是已保存的 `model.patch` 的 SHA-256；文件缺失时为 `null`。是否完整另看 `patch_complete`，不完整但已保存的补丁也有摘要。
+
+补丁导出先保存工作副本的 `workspace.patch`。若模型直接修改了原始 `/app` 或 `/testbed`，额外保存 `source.patch` 和实际 `baseline.tar`，将两处修改按共同基线合并为 `model.patch`；无冲突时才更新原始任务仓库供同次 verifier 使用。冲突或导出错误写入 `aster-result.json` 的 `export_error` / `patch_error`，保留 Agent 原有停止原因及已经保存的补丁。冲突时没有可代表全部修改的 `model.patch`，因此无法评分；不任意选择一边作为成绩。原始 `report.json` 仍描述编码助手工作副本，最终评分补丁及其完整性以 `aster-result.json` 为准。
 
 清单中的 `environment_resources` 记录任务声明的环境配置，是否强制执行由 Harbor 官方后端决定，不作本项目已验证硬配额的承诺。`workspace_bytes` 仍只限制编码助手自身的快照与依赖捕获。此前自建后端的日志 16 MiB 限制、分区配额、挂载检查和文件导出配额均已撤销，不再作为评测前置条件。
 

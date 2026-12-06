@@ -30,6 +30,7 @@ htmlcov/
 /docs/agents/
 /UPSTREAM_COMPARISON.md
 /docs/acceptance-live.json
+/outputs/metrics-20261204/
 
 # Session history and logs
 .sessions/

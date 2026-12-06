@@ -122,7 +122,8 @@ class TaskConfig:
     max_repeated_tool_failures: int = 3
     worker_include_paths: tuple[str, ...] = ()
     runtime_dependency_paths: tuple[str, ...] = ()
-    allow_empty_submodules: bool = False
+    allow_ignored_submodules: bool = False
+    allow_contained_symlinks: bool = False
     worker_capacity: int = 2
 
 
@@ -530,6 +531,8 @@ class RepositoryTask:
             self.config.workspace_bytes,
             self.config.worker_include_paths,
             tuple(sorted(self._version_paths)),
+            False,
+            self.config.allow_contained_symlinks,
         )
         return hashlib.sha256(data).hexdigest()
 
@@ -1437,6 +1440,7 @@ class RepositoryTask:
                             cfg.workspace_bytes,
                             cfg.worker_include_paths,
                             tuple(sorted(self._version_paths)),
+                            allow_contained_symlinks=cfg.allow_contained_symlinks,
                         )
                     elif env.interrupted_archive is not None:
                         data = env.interrupted_archive
@@ -1621,7 +1625,13 @@ async def start_task(config: TaskConfig) -> RepositoryTask:
     source, storage = _validate(config)
     if config.image is None:
         archive = await asyncio.to_thread(
-            capture_git, source, config.workspace_bytes, config.worker_include_paths, (), config.allow_empty_submodules
+            capture_git,
+            source,
+            config.workspace_bytes,
+            config.worker_include_paths,
+            (),
+            config.allow_ignored_submodules,
+            config.allow_contained_symlinks,
         )
     else:
         archive = await asyncio.to_thread(_archive_source, source, config.workspace_bytes)

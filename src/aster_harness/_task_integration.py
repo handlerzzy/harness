@@ -24,6 +24,8 @@ def read_tree(archive: bytes) -> Tree:
                 content = stream.extractfile(member)
                 assert content is not None
                 result[member.name] = (content.read(), member.mode)
+            elif member.issym():
+                result[member.name] = (os.fsencode(member.linkname), 0o120000)
     return result
 
 
@@ -35,6 +37,10 @@ def merge(base: Tree, parent: Tree, worker: Tree) -> tuple[Tree, list[str], list
     for path in sorted(base.keys() | worker.keys()):
         old, ours, theirs = base.get(path), parent.get(path), worker.get(path)
         if old == theirs or ours == theirs:
+            continue
+        # Link changes must never be silently dropped or applied as regular files.
+        if any(value is not None and value[1] == 0o120000 for value in (old, ours, theirs)):
+            conflicts.append(path)
             continue
         if ours == old:
             merged = theirs

@@ -54,7 +54,7 @@ def git_mode(mode: int) -> int:
 
 def archive_paths(archive: bytes) -> tuple[str, ...]:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source:
-        return tuple(member.name for member in source if member.isfile())
+        return tuple(member.name for member in source if member.isfile() or member.issym())
 
 
 def capture_git(
@@ -62,7 +62,8 @@ def capture_git(
     limit: int,
     includes: tuple[str, ...] = (),
     baseline_paths: tuple[str, ...] = (),
-    allow_empty_submodules: bool = False,
+    allow_ignored_submodules: bool = False,
+    allow_contained_symlinks: bool = False,
 ) -> bytes:
     """Two complete reads plus Git-state checks detect unstable source captures."""
     if Path(os.fsdecode(_git(root, "rev-parse", "--show-toplevel")).strip()).resolve() != root:
@@ -87,7 +88,7 @@ def capture_git(
         state += _git(root, "rev-parse", "--verify", "HEAD")
         state += (gitdir / "index").read_bytes() if (gitdir / "index").exists() else b""
         entries = _git(root, "ls-files", "--stage", "-z")
-        empty_submodules: set[bytes] = set()
+        ignored_submodules: set[bytes] = set()
         for entry in entries.split(b"\0"):
             if not entry:
                 continue
@@ -98,27 +99,30 @@ def capture_git(
                 relative = Path(os.fsdecode(name))
                 item = root / relative
                 if (
-                    not allow_empty_submodules
+                    not allow_ignored_submodules
                     or relative.is_absolute()
                     or ".." in relative.parts
                     or any(parent.is_symlink() for parent in [item, *list(item.parents)[: len(relative.parts) - 1]])
-                    or (item.exists() and (not item.is_dir() or any(item.iterdir())))
+                    or (item.exists() and not item.is_dir())
                 ):
                     raise ValueError("submodules and unmerged indexes are unsupported")
-                empty_submodules.add(name)
+                # Submodule contents belong to another repository and are not part of
+                # the delivered patch. Ignore them whether or not they are populated;
+                # only the superproject's gitlink itself is tracked.
+                ignored_submodules.add(name)
         names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
-        return state + entries, names, frozenset(empty_submodules)
+        return state + entries, names, frozenset(ignored_submodules)
 
     def read() -> tuple[bytes, bytes]:
-        state, raw_names, empty_submodules = git_state()
+        state, raw_names, ignored_submodules = git_state()
         names = (
-            (set(raw_names.split(b"\0")) | {os.fsencode(name) for name in baseline_paths}) - {b""} - empty_submodules
+            (set(raw_names.split(b"\0")) | {os.fsencode(name) for name in baseline_paths}) - {b""} - ignored_submodules
         )
         for pattern in includes:
             relative = Path(pattern)
             if any(
                 relative == Path(os.fsdecode(name)) or relative in Path(os.fsdecode(name)).parents
-                for name in empty_submodules
+                for name in ignored_submodules
             ):
                 raise ValueError("include paths cannot contain an uninitialized submodule")
             if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts or not relative.parts:
@@ -155,13 +159,37 @@ def capture_git(
                 if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts:
                     raise ValueError("unsupported Git path")
                 item = root / relative
-                if any(parent.is_symlink() for parent in [item, *list(item.parents)[: len(relative.parts) - 1]]):
+                if any(parent.is_symlink() for parent in list(item.parents)[: len(relative.parts) - 1]):
                     raise ValueError("symlinks are unsupported in local repository inputs")
                 try:
                     before = item.lstat()
                 except FileNotFoundError:
                     observed[item] = None
                     continue  # tracked deletion belongs in the actual baseline
+                if stat.S_ISLNK(before.st_mode):
+                    if not allow_contained_symlinks:
+                        raise ValueError("symlinks are unsupported in local repository inputs")
+                    target = os.readlink(item)
+                    if os.path.isabs(target) or not (item.parent / target).resolve().is_relative_to(root):
+                        raise ValueError("repository symlink escapes its workspace: " + name)
+                    observed[item] = signature(item)
+                    total += len(os.fsencode(target))
+                    if total > limit:
+                        raise ValueError("repository exceeds workspace limit")
+                    for parent in reversed(relative.parents):
+                        if parent == Path(".") or str(parent) in directories:
+                            continue
+                        info = tarfile.TarInfo(str(parent))
+                        info.type = tarfile.DIRTYPE
+                        info.mode = 0o755
+                        archive.addfile(info)
+                        directories.add(str(parent))
+                    info = tarfile.TarInfo(name)
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = target
+                    info.mode = 0o777
+                    archive.addfile(info)
+                    continue
                 if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                     raise ValueError("only regular files are supported in local repository inputs: " + name)
                 total += before.st_size
@@ -191,7 +219,7 @@ def capture_git(
                 archive.addfile(info, io.BytesIO(content))
                 if buffer.tell() > limit + 8 * 1024**2:
                     raise ValueError("repository archive exceeds workspace limit")
-        if git_state() != (state, raw_names, empty_submodules) or any(
+        if git_state() != (state, raw_names, ignored_submodules) or any(
             signature(item) != value for item, value in observed.items()
         ):
             raise ValueError("repository changed during baseline capture; retry")

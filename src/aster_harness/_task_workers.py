@@ -329,7 +329,13 @@ class Workers(Delegation):
             config = self.task.config
             paths = tuple(set(archive_paths(base)) | set(archive_paths(delivery)))
             parent = await asyncio.to_thread(
-                capture_git, Path(env.cwd), config.workspace_bytes, config.worker_include_paths, paths
+                capture_git,
+                Path(env.cwd),
+                config.workspace_bytes,
+                config.worker_include_paths,
+                paths,
+                False,
+                config.allow_contained_symlinks,
             )
             parent_tree = await asyncio.to_thread(read_tree, parent)
             changes, deleted, conflicts = await asyncio.to_thread(
@@ -374,7 +380,13 @@ class Workers(Delegation):
                     signal,
                 )
             current = await asyncio.to_thread(
-                capture_git, Path(env.cwd), config.workspace_bytes, config.worker_include_paths, paths
+                capture_git,
+                Path(env.cwd),
+                config.workspace_bytes,
+                config.worker_include_paths,
+                paths,
+                False,
+                config.allow_contained_symlinks,
             )
             if current != parent:
                 raise ValueError("workspace changed during integration; retry")
@@ -495,7 +507,13 @@ class Workers(Delegation):
             # Native Git reads run off the event loop; tool execution is sequential
             # in this parent. External writers are detected by the capture itself.
             archive = await asyncio.to_thread(
-                capture_git, Path(task._env.cwd), cfg.snapshot_bytes, cfg.worker_include_paths
+                capture_git,
+                Path(task._env.cwd),
+                cfg.snapshot_bytes,
+                cfg.worker_include_paths,
+                (),
+                False,
+                cfg.allow_contained_symlinks,
             )
             if cfg.api_key.encode() in archive:
                 raise ValueError("worker baseline contains model credential")
@@ -703,15 +721,33 @@ class Workers(Delegation):
             assert isinstance(main_env, LocalTaskEnv)
             paths = tuple(set(archive_paths(base)) | set(archive_paths(worker.baseline)))
             parent = await asyncio.to_thread(
-                capture_git, Path(main_env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+                capture_git,
+                Path(main_env.cwd),
+                cfg.workspace_bytes,
+                cfg.worker_include_paths,
+                paths,
+                False,
+                cfg.allow_contained_symlinks,
             )
             paths = tuple(set(paths) | set(archive_paths(parent)))
             current = await asyncio.to_thread(
-                capture_git, Path(worker.env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+                capture_git,
+                Path(worker.env.cwd),
+                cfg.workspace_bytes,
+                cfg.worker_include_paths,
+                paths,
+                False,
+                cfg.allow_contained_symlinks,
             )
             paths = tuple(set(paths) | set(archive_paths(current)))
             parent = await asyncio.to_thread(
-                capture_git, Path(main_env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+                capture_git,
+                Path(main_env.cwd),
+                cfg.workspace_bytes,
+                cfg.worker_include_paths,
+                paths,
+                False,
+                cfg.allow_contained_symlinks,
             )
             parent_tree, worker_tree = read_tree(parent), read_tree(current)
             changes, deleted, conflicts = await asyncio.to_thread(merge, read_tree(base), worker_tree, parent_tree)
@@ -729,10 +765,22 @@ class Workers(Delegation):
             if cfg.api_key.encode() in parent:
                 raise ValueError("main workspace contains model credential")
             parent_check = await asyncio.to_thread(
-                capture_git, Path(main_env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+                capture_git,
+                Path(main_env.cwd),
+                cfg.workspace_bytes,
+                cfg.worker_include_paths,
+                paths,
+                False,
+                cfg.allow_contained_symlinks,
             )
             worker_check = await asyncio.to_thread(
-                capture_git, Path(worker.env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, paths
+                capture_git,
+                Path(worker.env.cwd),
+                cfg.workspace_bytes,
+                cfg.worker_include_paths,
+                paths,
+                False,
+                cfg.allow_contained_symlinks,
             )
             if parent_check != parent or worker_check != current:
                 raise ValueError("workspace changed during synchronization; retry")
@@ -916,7 +964,13 @@ class Workers(Delegation):
                 # Export tracked and non-ignored files plus explicit includes,
                 # without Git administrative data. The baseline itself stays immutable.
                 data = await asyncio.to_thread(
-                    capture_git, Path(env.cwd), cfg.workspace_bytes, cfg.worker_include_paths, archive_paths(baseline)
+                    capture_git,
+                    Path(env.cwd),
+                    cfg.workspace_bytes,
+                    cfg.worker_include_paths,
+                    archive_paths(baseline),
+                    False,
+                    cfg.allow_contained_symlinks,
                 )
                 exported = directory / ("delivery-" + report["run_id"])
                 exported.mkdir()

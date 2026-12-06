@@ -5,17 +5,25 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import io
 import json
 import os
 import shutil
 import signal
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from aster_harness import TaskConfig, start_task
-from aster_harness._task_worktree import capture_git
+from aster_harness import TaskConfig, TaskResult, start_task
+from aster_harness._task_archive import extract_task_archive
+from aster_harness._task_integration import apply as apply_changes
+from aster_harness._task_integration import merge, read_tree
+from aster_harness._task_patch import create_patch
+from aster_harness._task_worktree import archive_paths, capture_git, prepare_worktree
 
 
 def gitlinks(repository: str) -> tuple[bytes, ...]:
@@ -28,6 +36,86 @@ def gitlinks(repository: str) -> tuple[bytes, ...]:
     return tuple(entry for entry in entries.split(b"\0") if entry.startswith(b"160000 "))
 
 
+def export_patch(config: dict[str, Any], result: TaskResult, baseline_gitlinks: tuple[bytes, ...], logs: Path) -> None:
+    """Preserve both editing locations and merge them against the actual task baseline."""
+    patch = result.patch.read_bytes() if result.patch is not None else None
+    if patch is not None:
+        (logs / "workspace.patch").write_bytes(patch)
+    if result.baseline is None:
+        if patch is None:
+            return
+        raise ValueError("task baseline is missing")
+    baseline = result.baseline.read_bytes()
+    if hashlib.sha256(baseline).hexdigest() != result.baseline_sha256:
+        raise ValueError("task baseline digest changed")
+    repository = Path(config["repository"])
+    source = capture_git(
+        repository,
+        config["workspace_bytes"],
+        tuple(config["worker_include_paths"]),
+        archive_paths(baseline),
+        True,
+        True,
+    )
+    links_changed = baseline_gitlinks != gitlinks(config["repository"])
+    if hashlib.sha256(source).hexdigest() == result.baseline_sha256 and not links_changed:
+        if patch is None:
+            return
+        (logs / "model.patch").write_bytes(patch)
+        if patch and result.patch_complete:
+            for flags in (("--check",), ()):
+                completed = subprocess.run(
+                    ["git", "-C", str(repository), "apply", "--binary", *flags, str(logs / "model.patch")],
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
+                if completed.returncode:
+                    raise ValueError("task patch could not be applied to the task repository")
+        return
+
+    # All reconciliation happens in temporary copies. A conflict never overwrites
+    # either set of edits or turns one side into the canonical evaluation patch.
+    (logs / "baseline.tar").write_bytes(baseline)
+    with tempfile.TemporaryDirectory(prefix="aster-harbor-patch-") as temporary:
+        root = Path(temporary)
+        combined = root / "combined"
+        combined.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(source)) as archive:
+            extract_task_archive(archive, combined)
+        create_patch(result.baseline, combined, logs / "source.patch", config["output_bytes"])
+        if links_changed:
+            raise ValueError("task repository gitlinks changed; cannot represent them in the exported patch")
+        if patch is None:
+            # The task's patch_complete / patch_error still describe the missing
+            # workspace export; this is explicitly only the captured source side.
+            shutil.copy2(logs / "source.patch", logs / "model.patch")
+            return
+        workspace = prepare_worktree(baseline, root / "workspace")
+        if patch:
+            subprocess.run(
+                ["git", "-C", str(workspace), "apply", "--binary", str(logs / "workspace.patch")],
+                capture_output=True,
+                check=True,
+                timeout=120,
+            )
+        source_tree = read_tree(source)
+        changes, deleted, conflicts = merge(
+            read_tree(baseline),
+            source_tree,
+            read_tree(capture_git(workspace, config["workspace_bytes"], (), (), False, True)),
+        )
+        if conflicts:
+            raise ValueError("source/workspace patch conflict: " + ", ".join(conflicts))
+        apply_changes(combined, source_tree, changes, deleted)
+        for directory in sorted(combined.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+            if directory.is_dir() and not any(directory.iterdir()):
+                directory.rmdir()
+        create_patch(result.baseline, combined, logs / "model.patch", config["output_bytes"])
+        if result.patch_complete:
+            apply_changes(repository, source_tree, changes, deleted)
+
+
 async def run(config_path: Path, instruction_path: Path) -> int:
     config = json.loads(await asyncio.to_thread(config_path.read_text))
     logs = Path(config["logs_dir"])
@@ -36,7 +124,7 @@ async def run(config_path: Path, instruction_path: Path) -> int:
     try:
         baseline_gitlinks = await asyncio.to_thread(gitlinks, config["repository"])
         instruction = await asyncio.to_thread(instruction_path.read_text)
-        source_location = f'A code repository is available in the `{config["repository"]}` directory.'
+        source_location = f"A code repository is available in the `{config['repository']}` directory."
         if instruction.startswith(source_location):
             instruction = instruction.replace(
                 source_location, "A code repository is available in your current working directory.", 1
@@ -68,7 +156,8 @@ async def run(config_path: Path, instruction_path: Path) -> int:
                 max_repeated_tool_failures=config["max_repeated_tool_failures"],
                 worker_include_paths=tuple(config["worker_include_paths"]),
                 runtime_dependency_paths=tuple(config["runtime_dependency_paths"]),
-                allow_empty_submodules=True,
+                allow_ignored_submodules=True,
+                allow_contained_symlinks=True,
                 verification_command=config["verification_command"],
             )
         )
@@ -115,35 +204,19 @@ async def run(config_path: Path, instruction_path: Path) -> int:
             "resources_released": result.resources_released,
             "verification": result.verification,
             "error": result.error,
+            "export_error": None,
         }
-        if result.patch:
-            patch = result.patch.read_bytes()
-            before = result.baseline_sha256
-            after = hashlib.sha256(
-                await asyncio.to_thread(
-                    capture_git,
-                    Path(config["repository"]),
-                    config["workspace_bytes"],
-                    tuple(config["worker_include_paths"]),
-                    (),
-                    True,
-                )
-            ).hexdigest()
-            if before != after or baseline_gitlinks != await asyncio.to_thread(gitlinks, config["repository"]):
-                raise ValueError("task repository changed while the agent ran")
-            (logs / "model.patch").write_bytes(patch)
-            status["patch_sha256"] = hashlib.sha256(patch).hexdigest()
-            if patch and result.patch_complete:
-                for flags in (("--check",), ()):
-                    completed = await asyncio.to_thread(
-                        subprocess.run,
-                        ["git", "-C", config["repository"], "apply", "--binary", *flags, str(logs / "model.patch")],
-                        capture_output=True,
-                        timeout=120,
-                        check=False,
-                    )
-                    if completed.returncode:
-                        raise ValueError("task patch could not be applied to the task repository")
+        try:
+            await asyncio.to_thread(export_patch, config, result, baseline_gitlinks, logs)
+        except Exception as exc:
+            status["export_error"] = (type(exc).__name__ + ": " + str(exc)).replace(
+                os.environ["ASTER_API_KEY"], "[redacted]"
+            )
+            status["patch_complete"] = False
+            status["patch_error"] = status["export_error"]
+            status["failure_class"] = "environment"
+        if (logs / "model.patch").is_file():
+            status["patch_sha256"] = hashlib.sha256((logs / "model.patch").read_bytes()).hexdigest()
         reported: set[str] = set()
 
         def collect_models(value: object) -> None:
@@ -162,7 +235,7 @@ async def run(config_path: Path, instruction_path: Path) -> int:
                 collect_models(json.loads(path.read_text()))
         status["reported_models"] = sorted(reported) or None
         (logs / "aster-result.json").write_text(json.dumps(status, indent=2))
-        return 0 if result.reason == "completed" and result.patch_complete else 1
+        return 0 if result.reason == "completed" and status["patch_complete"] and not status["export_error"] else 1
     finally:
         await client.aclose()
 
