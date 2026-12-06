@@ -77,3 +77,16 @@ python -m aster_harness.harbor_regrade --task "$TASK" --attempt "$ATTEMPT" --out
 历史证据在 `.scratch/agent-capability-evaluation/pilot-installed-20261202/`，包括 `retry-path-fix`、`second-submodule-fix`、`third-run` 三个 trial，以及对应 `regrade-path-fix`、`regrade-second`、`regrade-third`。汇总见 [试跑记录](../harbor/pilot-results-2026-12-02.md)。三个 `regrade.json` 各有 `status`、`reward`、`phase_seconds`、补丁摘要和完整性；trial 的 Harbor `result.json` 提供阶段时间，`agent/aster-result.json` 提供补丁、导出和停止信息，`agent/report.json` 提供 `reason`、`error`、`stop_reason`、轨迹完整性、资源状态与 `budget`。`budget` 有输入、输出、缓存读取、未缓存输入、已知/未知尝试，`budget_breakdown.by_agent` 和 `.by_retry` 是同一用量的不同划分，不能相加。三题总量是 119 请求、输入 3,021,607（含缓存 2,949,376）、输出 56,191；详情及成本估算见 `.scratch/agent-engineering-metrics/pilot-cost-estimate.md`。
 
 `agent/events.jsonl`、`session.json`、命令日志及可能存在的子会话是工具、响应和协作的来源；轨迹截断时只能统计可见部分。三题没有 worker 样本，不能确认子工具错误、并发与集成统计的实际覆盖；压缩样本及按压缩拆分的费用也不足。Session 中的压缩记录可提供已有字段，不能把缺失当零。响应延迟、工具调用配对、重试退避和失败阶段仅在原始记录实际存在时统计；尚不能证明全部可提取。未为填满这些指标改造生命周期或增加事件，也未调用真实模型。
+
+### 离线工程指标汇总
+
+在保留原始产物的环境中重算（不调用模型或 verifier）：
+
+```bash
+python evaluation/agent-engineering-metrics/summarize.py outputs/metrics-20261204/live-results.json \
+  --json /tmp/metrics-detail.json --report /tmp/metrics-report.md
+```
+
+生成的 [明细](metrics-20261206.json) 和 [报告](metrics-20261206.md) 是本批快照；原始路径在逐次尝试中保留，第 1–23 题位于原始可视化目录，不随 Git 提交。计算基于已有汇总中的预算及评分记录，并读取各次运行的 Session 和事件。完整费用因一次未知 usage 无法给出；报告同时列出已知费用部分。不同尝试和历史三题不合并；原始输出缺失时数据覆盖会下降。
+
+历史三题离线核对：使用 `retry-path-fix`、`second-submodule-fix`、`third-run` 各自 `agent/report.json` 和对应的 `regrade.json`，按记录中的任务 ID 关联。三个评分均通过；合计输入 3,021,607、缓存读取 2,949,376、输出 56,191 token，与试跑记录一致。以本批价格仅作计算核对，得到 0.71196504 元，不代表历史账单；历史实际费用未知。
