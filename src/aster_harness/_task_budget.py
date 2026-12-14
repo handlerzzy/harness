@@ -49,7 +49,9 @@ class TaskBudget:
             "by_retry": {name: dict(values) for name, values in self._by_retry.items()},
         }
 
-    def reserve(self, payload: dict[str, Any], *, agent: str = "unknown", retry: bool = False) -> tuple[int, int, str, bool]:
+    def reserve(
+        self, payload: dict[str, Any], *, agent: str = "unknown", retry: bool = False
+    ) -> tuple[int, int, str, bool]:
         if self.stopped:
             raise BudgetExhausted("task stopped")
         # UTF-8 bytes are a conservative, reproducible proxy; this is not billing.
